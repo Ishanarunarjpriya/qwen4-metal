@@ -1,0 +1,83 @@
+tensor                          rel.err    max|diff|  (vs llama.cpp)
+model.input_embed              0.00e+00            0 
+beta_sigmoid-0                 2.68e-04     0.001512 
+gate-0                         4.96e-05      0.01361 
+conv_output_silu-0             9.38e-04     0.004198 
+q_conv_predelta-0              1.07e-03     0.001912 
+k_conv_predelta-0              1.49e-03     0.001717 
+attn_output-0                  7.92e-04    4.585e-05 
+final_output-0                 1.27e-03      0.01037 
+linear_attn_out-0              2.94e-03      0.03161 
+hc_mixed-0                     5.59e-03      0.01905 
+ffn_moe_out-0                  9.07e-03     0.002245 
+ffn_shexp_gated-0              2.94e-03     0.002627 
+ffn_out-0                      5.51e-03     0.003638 
+l_last-0                       4.08e-03     0.003304 
+ple_embd                       0.00e+00            0 
+ple_gate-1                     2.32e-03    0.0004732 
+ple_conv_out-1                 1.43e-04    0.0001389 
+beta_sigmoid-1                 1.29e-03     0.003046 
+gate-1                         2.27e-03       0.4156 
+conv_output_silu-1             5.36e-03     0.004573 
+q_conv_predelta-1              6.19e-03     0.004239 
+k_conv_predelta-1              6.15e-03     0.005966 
+attn_output-1                  4.23e-03    9.634e-05 
+final_output-1                 6.05e-03      0.02227 
+linear_attn_out-1              7.73e-03      0.02493 
+hc_mixed-1                     8.17e-03      0.02791 
+ffn_moe_out-1                  1.61e-02     0.002737 
+ffn_shexp_gated-1              8.07e-03     0.002261 
+ffn_out-1                      1.26e-02     0.002793 
+l_last-1                       4.47e-03     0.003276 
+l_last-2                       9.81e-03      0.01047 
+Qcur-3                         1.77e-02       0.1968 
+Kcur-3                         2.11e-02       0.2026 
+Vcur-3                         2.54e-02       0.1217 
+attn_pregate-3                 1.06e-02      0.05926 
+attn_gated-3                   1.16e-02      0.02323 
+attn_output-3                  1.78e-02      0.01407 
+hc_mixed-3                     2.92e-02      0.08002 
+ffn_moe_out-3                  3.28e-02     0.008145 
+ffn_shexp_gated-3              2.93e-02     0.004231 
+ffn_out-3                      3.09e-02     0.008735 
+l_last-3                       1.06e-02     0.009859 
+l_last-4                       1.12e-02      0.01302 
+l_last-5                       1.79e-02      0.02848 
+l_last-6                       1.72e-02      0.05416 
+l_last-7                       1.70e-02      0.05319 
+l_last-8                       1.84e-02      0.05381 
+l_last-9                       2.43e-02      0.04954 
+l_last-10                      2.66e-02      0.06606 
+l_last-11                      1.56e-02      0.06537 
+l_last-12                      1.51e-02      0.06645 
+l_last-13                      1.62e-02      0.07135 
+l_last-14                      1.60e-02      0.06654 
+l_last-15                      1.67e-02      0.07953 
+l_last-16                      1.93e-02      0.07955 
+l_last-17                      2.41e-02       0.1015 
+l_last-18                      2.50e-02       0.1242 
+l_last-19                      2.54e-02       0.1247 
+l_last-20                      3.17e-02       0.1428 
+l_last-21                      4.05e-02       0.1893 
+l_last-22                      4.71e-02       0.4594 
+l_last-23                      5.30e-02       0.4871   <-- off
+l_last-24                      5.47e-02       0.4867   <-- off
+l_last-25                      5.06e-02       0.4998   <-- off
+l_last-26                      5.11e-02       0.5679   <-- off
+l_last-27                      5.17e-02       0.5757   <-- off
+l_last-28                      5.16e-02       0.5783   <-- off
+l_last-29                      5.28e-02       0.7138   <-- off
+l_last-30                      5.34e-02       0.6955   <-- off
+l_last-31                      5.49e-02       0.6946   <-- off
+l_last-32                      5.83e-02       0.7102   <-- off
+l_last-33                      5.30e-02       0.9771   <-- off
+l_last-34                      5.42e-02        0.999   <-- off
+l_last-35                      5.50e-02       0.9439   <-- off
+l_last-36                      7.11e-02        1.416   <-- off
+l_last-37                      7.11e-02        1.307   <-- off
+l_last-38                      7.29e-02        1.452   <-- off
+l_last-39                      6.80e-02        1.467   <-- off
+result_norm                    7.66e-02        2.194   <-- off
+result_output                  7.68e-02        2.422   <-- off
+
+next token: 11751 ' Paris' (logit 17.0052); 19 tensor(s) off by more than 5%

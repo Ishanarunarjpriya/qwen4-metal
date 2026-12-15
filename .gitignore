@@ -1,0 +1,12 @@
+.DS_Store
+.freebuff/
+build/
+q4m
+*.log
+pp_toks.txt
+# reference dumps from llama.cpp (regenerable, hundreds of MB)
+ref/
+ours/
+# model weights and compiled CoreML models live outside the repo
+*.gguf
+*.mlmodelc/

@@ -1,0 +1,88 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file. Handles \"quotes\", tabs\tand unicode: café 中文 😀",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Path to read"
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "bash",
+    "description": "Run a command",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "env": {
+       "type": "object",
+       "additionalProperties": {
+        "type": "string"
+       }
+      },
+      "flags": {
+       "type": "array",
+       "items": {
+        "type": "boolean"
+       }
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  },
+  {
+   "role": "assistant",
+   "content": "Let me check.",
+   "tool_calls": [
+    {
+     "id": "c9",
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "arguments": "{}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c9",
+   "content": "done"
+  }
+ ]
+}

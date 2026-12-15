@@ -1,0 +1,8 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>system
+Dev rules<|im_end|>
+<|im_start|>user
+Go<|im_end|>
+<|im_start|>assistant
+<think>

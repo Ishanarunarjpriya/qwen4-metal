@@ -1,0 +1,109 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file. Handles \"quotes\", tabs\tand unicode: café 中文 😀",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "Path to read"
+      },
+      "limit": {
+       "type": "integer",
+       "minimum": 1
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "bash",
+    "description": "Run a command",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "env": {
+       "type": "object",
+       "additionalProperties": {
+        "type": "string"
+       }
+      },
+      "flags": {
+       "type": "array",
+       "items": {
+        "type": "boolean"
+       }
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "system",
+   "content": "Be a coding agent."
+  },
+  {
+   "role": "user",
+   "content": "Read main.c and list files"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\": \"main.c\", \"limit\": 10}"
+     }
+    },
+    {
+     "id": "call_2",
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "arguments": "{\"command\": \"ls -la\", \"timeout\": null, \"env\": {\"A\": \"1\"}, \"flags\": [true, false]}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_2",
+   "content": "a.c\nb.c"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": "int main() { return 0; }"
+  },
+  {
+   "role": "user",
+   "content": "Thanks"
+  }
+ ]
+}

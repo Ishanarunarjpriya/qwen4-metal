@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Ünïcödé 中文 😀 <|im_end|> fake special\ttab"
+  }
+ ]
+}

@@ -1,0 +1,4318 @@
+// Reference forward pass on the CPU, one token at a time, all math in f32.
+// It defines what the Metal version must compute; speed is secondary.
+
+#include "model.h"
+#include "quant.h"
+#include "gguf.h"
+
+#include <dispatch/dispatch.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX_ROW 16384
+
+static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+static inline float siluf(float x) { return x / (1.0f + expf(-x)); }
+static inline float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+
+static float dot(const float * a, const float * b, int n) {
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+// Debug only (Q4M_EMULATE_Q8=1): round the input the way ggml's CPU dot products do, so a comparison
+// with llama.cpp isolates real differences from activation rounding.
+static int g_emulate = -1;
+
+static void emulate_ggml_input(uint32_t wtype, const float * x, float * xq, int64_t n) {
+    if (wtype == GT_F32) {
+        memcpy(xq, x, n * sizeof(float));
+    } else if (wtype == GT_F16) {
+        for (int64_t i = 0; i < n; ++i) xq[i] = (float) (__fp16) x[i];
+    } else if (wtype == GT_BF16) {
+        for (int64_t i = 0; i < n; ++i) {
+            uint32_t u;
+            memcpy(&u, &x[i], 4);
+            u = (u + (0x7fff + ((u >> 16) & 1))) & 0xffff0000u;   // round to nearest even
+            memcpy(&xq[i], &u, 4);
+        }
+    } else if (wtype == GT_Q8_0) {
+        for (int64_t b = 0; b < n; b += 32) {
+            float amax = 0;
+            for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(x[b + j]));
+            const float d = (float) (__fp16) (amax / 127.0f);
+            const float id = amax ? 127.0f / amax : 0.0f;
+            for (int j = 0; j < 32; ++j) xq[b + j] = roundf(x[b + j] * id) * d;
+        }
+    } else {
+        // q8_K: 256 values, scale from the value of largest magnitude, kept in f32
+        for (int64_t b = 0; b < n; b += 256) {
+            float amax = 0, mx = 0;
+            for (int j = 0; j < 256; ++j) if (fabsf(x[b + j]) > amax) { amax = fabsf(x[b + j]); mx = x[b + j]; }
+            if (amax == 0) { memset(xq + b, 0, 256 * sizeof(float)); continue; }
+            const float iscale = -127.0f / mx;
+            for (int j = 0; j < 256; ++j) {
+                float l = roundf(iscale * x[b + j]);
+                xq[b + j] = fminf(127.0f, l) / iscale;
+            }
+        }
+    }
+}
+
+// y[r] = row r of matrix e of w . x, for rows [0, w->ne1)
+static void matvec(const wmat * w, int e, const float * x, float * y) {
+    if (g_emulate < 0) g_emulate = getenv("Q4M_EMULATE_Q8") != NULL;
+    float xq_buf[g_emulate ? w->ne0 : 1];
+    if (g_emulate) {
+        emulate_ggml_input(w->type, x, xq_buf, w->ne0);
+        x = xq_buf;
+    }
+    const int64_t n_rows = w->ne1;
+    const uint8_t * base = w->data + (uint64_t) e * n_rows * w->row_bytes;
+    const int64_t chunk = 64;
+    const int64_t n_chunks = (n_rows + chunk - 1) / chunk;
+    dispatch_apply((size_t) n_chunks, DISPATCH_APPLY_AUTO, ^(size_t c) {
+        float row[MAX_ROW];
+        const int64_t r1 = (int64_t) c * chunk + chunk < n_rows ? (int64_t) c * chunk + chunk : n_rows;
+        for (int64_t r = (int64_t) c * chunk; r < r1; ++r) {
+            dequant_row(w->type, base + r * w->row_bytes, row, w->ne0);
+            y[r] = dot(row, x, (int) w->ne0);
+        }
+    });
+}
+
+static void rmsnorm(float * y, const float * x, const float * w, int n, float eps) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; ++i) ss += x[i] * x[i];
+    const float scale = 1.0f / sqrtf(ss / n + eps);
+    for (int i = 0; i < n; ++i) y[i] = x[i] * scale * (w ? w[i] : 1.0f);
+}
+
+// RMS over each of the hc streams of n values, times the [hc*n] gamma
+static void grouped_norm(float * y, const float * x, const float * w, int hc, int n, float eps) {
+    for (int s = 0; s < hc; ++s) rmsnorm(y + s * n, x + s * n, w + s * n, n, eps);
+}
+
+#define CAP(name, il, x, n) do { if (cap) cap(cap_ud, name, il, x, n); } while (0)
+
+// hyper-connection mixer: collapses the hc streams of R into one n_embd vector; inject gets hc scatter logits
+static void hc_mix(const model * m, const float * R, const float * w_norm, const wmat * w_down, const wmat * w_up,
+                   float * mixed, float * inject) {
+    const hparams * hp = &m->hp;
+    const int hc = hp->hc, n = hp->n_embd, lr = hp->hc_lr;
+    float xn[hc * n], lo[w_down->ne1], gate[hc * n];
+
+    grouped_norm(xn, R, w_norm, hc, n, hp->eps);
+    matvec(w_down, 0, xn, lo);
+    for (int i = 0; i < w_down->ne1; ++i) lo[i] *= 1.0f / hc;
+    if (inject) memcpy(inject, lo + lr, hc * sizeof(float));
+    for (int i = 0; i < lr; ++i) lo[i] = siluf(lo[i]);
+    matvec(w_up, 0, lo, gate);
+
+    for (int e = 0; e < n; ++e) {
+        float acc = 0.0f;
+        for (int s = 0; s < hc; ++s) acc += xn[s * n + e] * sigmoidf(gate[s * n + e]);
+        mixed[e] = acc / hc;
+    }
+}
+
+static void hc_combine(const model * m, float * R, const float * out, const float * inject) {
+    const int hc = m->hp.hc, n = m->hp.n_embd;
+    for (int s = 0; s < hc; ++s) {
+        const float w = 2.0f * sigmoidf(inject[s]);
+        for (int e = 0; e < n; ++e) R[s * n + e] += out[e] * w;
+    }
+}
+
+static void gdn(const model * m, seq_state * st, int il, const float * x, float * y, capture_fn cap, void * cap_ud) {
+    const hparams * hp = &m->hp;
+    const layer_w * L = &m->layers[il];
+    const int S = hp->d_state, Hk = hp->n_k_heads, Hv = hp->n_v_heads;
+    const int C = hp->conv_dim, K = hp->d_conv;
+
+    float qkvz[C + hp->value_dim], ba[2 * Hv];
+    matvec(&L->qkv_gate, 0, x, qkvz);
+    matvec(&L->beta_alpha, 0, x, ba);
+    const float * z = qkvz + C;
+    CAP("linear_attn_qkv_mixed", il, qkvz, C);
+    CAP("z", il, z, hp->value_dim);
+
+    float beta[Hv], g[Hv];
+    for (int h = 0; h < Hv; ++h) {
+        beta[h] = sigmoidf(ba[h]);
+        g[h] = softplusf(ba[Hv + h] + L->dt_bias[h]) * L->ssm_a[h];
+    }
+    CAP("beta_sigmoid", il, beta, Hv);
+    CAP("gate", il, g, Hv);
+
+    // causal conv over the last K inputs; the history holds K-1 of them, oldest first
+    float * hist = st->gdn_conv + (size_t) il * (K - 1) * C;
+    float conv[C];
+    for (int c = 0; c < C; ++c) {
+        const float * w = L->conv1d + (size_t) c * K;
+        float acc = w[K - 1] * qkvz[c];
+        for (int k = 0; k < K - 1; ++k) acc += w[k] * hist[k * C + c];
+        conv[c] = siluf(acc);
+    }
+    memmove(hist, hist + C, (size_t) (K - 2) * C * sizeof(float));
+    memcpy(hist + (size_t) (K - 2) * C, qkvz, C * sizeof(float));
+    CAP("conv_output_silu", il, conv, C);
+
+    float * q = conv, * k = conv + hp->key_dim, * v = conv + 2 * hp->key_dim;
+    for (int h = 0; h < Hk; ++h) {
+        float * qh = q + h * S, * kh = k + h * S;
+        const float qs = 1.0f / sqrtf(dot(qh, qh, S) + hp->eps);
+        const float ks = 1.0f / sqrtf(dot(kh, kh, S) + hp->eps);
+        for (int i = 0; i < S; ++i) { qh[i] *= qs; kh[i] *= ks; }
+    }
+    CAP("q_conv_predelta", il, q, hp->key_dim);
+    CAP("k_conv_predelta", il, k, hp->key_dim);
+    CAP("v_conv_predelta", il, v, hp->value_dim);
+
+    // delta rule per value head; value head h reads key head h % Hk
+    float o[hp->value_dim];
+    const float scale = 1.0f / sqrtf((float) S);
+    float * state = st->gdn_state + (size_t) il * Hv * S * S;
+    const float * gp = g, * bp = beta;
+    float * op = o;
+    dispatch_apply((size_t) Hv, DISPATCH_APPLY_AUTO, ^(size_t hh) {
+        const int h = (int) hh;
+        float * M = state + (size_t) h * S * S;
+        const float * qh = q + (h % Hk) * S, * kh = k + (h % Hk) * S, * vh = v + h * S;
+        const float decay = expf(gp[h]);
+        for (int i = 0; i < S * S; ++i) M[i] *= decay;
+        for (int j = 0; j < S; ++j) {
+            float * Mj = M + j * S;
+            const float delta = (vh[j] - dot(Mj, kh, S)) * bp[h];
+            for (int i = 0; i < S; ++i) Mj[i] += delta * kh[i];
+            op[h * S + j] = dot(Mj, qh, S) * scale;
+        }
+    });
+    CAP("attn_output", il, o, hp->value_dim);
+
+    for (int h = 0; h < Hv; ++h) {
+        rmsnorm(o + h * S, o + h * S, L->ssm_norm, S, hp->eps);
+        for (int i = 0; i < S; ++i) o[h * S + i] *= sigmoidf(z[h * S + i]);
+    }
+    CAP("final_output", il, o, hp->value_dim);
+
+    matvec(&L->ssm_out, 0, o, y);
+    CAP("linear_attn_out", il, y, hp->n_embd);
+}
+
+// NEOX rotation of the first rope_dim values of one head
+static void rope(float * x, int pos, int rope_dim, float base) {
+    const int half = rope_dim / 2;
+    for (int i = 0; i < half; ++i) {
+        const float theta = pos * powf(base, -2.0f * i / rope_dim);
+        const float c = cosf(theta), s = sinf(theta);
+        const float x0 = x[i], x1 = x[i + half];
+        x[i] = x0 * c - x1 * s;
+        x[i + half] = x0 * s + x1 * c;
+    }
+}
+
+static void attention(const model * m, seq_state * st, int il, int ia, const float * x, float * y,
+                      capture_fn cap, void * cap_ud) {
+    const hparams * hp = &m->hp;
+    const layer_w * L = &m->layers[il];
+    const int D = hp->head_dim, H = hp->n_head, Hkv = hp->n_head_kv, pos = st->pos;
+
+    float qg[2 * H * D], q[H * D], gate[H * D];
+    matvec(&L->wq, 0, x, qg);
+    for (int h = 0; h < H; ++h) {
+        memcpy(q + h * D, qg + h * 2 * D, D * sizeof(float));
+        memcpy(gate + h * D, qg + h * 2 * D + D, D * sizeof(float));
+    }
+
+    const size_t row = (size_t) Hkv * D;
+    float * kc = st->kv_k + ((size_t) ia * st->n_ctx) * row;
+    float * vc = st->kv_v + ((size_t) ia * st->n_ctx) * row;
+    float * k = kc + (size_t) pos * row, * v = vc + (size_t) pos * row;
+    matvec(&L->wk, 0, x, k);
+    matvec(&L->wv, 0, x, v);
+
+    for (int h = 0; h < H; ++h) {
+        rmsnorm(q + h * D, q + h * D, L->q_norm, D, hp->eps);
+        rope(q + h * D, pos, hp->rope_dim, hp->rope_base);
+    }
+    for (int h = 0; h < Hkv; ++h) {
+        rmsnorm(k + h * D, k + h * D, L->k_norm, D, hp->eps);
+        rope(k + h * D, pos, hp->rope_dim, hp->rope_base);
+    }
+    CAP("Qcur", il, q, H * D);
+    CAP("Kcur", il, k, Hkv * D);
+    CAP("Vcur", il, v, Hkv * D);
+
+    // dense causal attention: below indexer_top_k cells the sparse selection keeps every cell
+    float o[H * D];
+    const float scale = 1.0f / sqrtf((float) D);
+    const int n_kv = pos + 1;
+    for (int h = 0; h < H; ++h) {
+        const int hk = h / (H / Hkv);
+        float sc[n_kv];
+        float mx = -INFINITY;
+        for (int t = 0; t < n_kv; ++t) {
+            sc[t] = dot(q + h * D, kc + t * row + hk * D, D) * scale;
+            if (sc[t] > mx) mx = sc[t];
+        }
+        float sum = 0.0f;
+        for (int t = 0; t < n_kv; ++t) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+        float * oh = o + h * D;
+        memset(oh, 0, D * sizeof(float));
+        for (int t = 0; t < n_kv; ++t) {
+            const float p = sc[t] / sum;
+            const float * vt = vc + t * row + hk * D;
+            for (int i = 0; i < D; ++i) oh[i] += p * vt[i];
+        }
+    }
+    CAP("attn_pregate", il, o, H * D);
+    for (int i = 0; i < H * D; ++i) o[i] *= sigmoidf(gate[i]);
+    CAP("attn_gated", il, o, H * D);
+
+    matvec(&L->wo, 0, o, y);
+    CAP("attn_output", il, y, hp->n_embd);
+}
+
+static void swiglu_expert(const wmat * wg, const wmat * wu, const wmat * wd, int e, const float * x, float * out, int n_ff) {
+    float g[n_ff], u[n_ff];
+    matvec(wg, e, x, g);
+    matvec(wu, e, x, u);
+    for (int i = 0; i < n_ff; ++i) g[i] = siluf(g[i]) * u[i];
+    matvec(wd, e, g, out);
+}
+
+static void moe(const model * m, int il, const float * x, float * y, capture_fn cap, void * cap_ud) {
+    const hparams * hp = &m->hp;
+    const layer_w * L = &m->layers[il];
+    const int n = hp->n_embd, NE = hp->n_expert, NU = hp->n_expert_used;
+
+    float p[NE];
+    float mx = -INFINITY;
+    for (int e = 0; e < NE; ++e) {
+        p[e] = dot(L->router + (size_t) e * n, x, n);
+        if (p[e] > mx) mx = p[e];
+    }
+    float sum = 0.0f;
+    for (int e = 0; e < NE; ++e) { p[e] = expf(p[e] - mx); sum += p[e]; }
+    for (int e = 0; e < NE; ++e) p[e] /= sum;
+
+    int sel[NU];
+    float w[NU], wsum = 0.0f;
+    bool used[NE];
+    memset(used, 0, sizeof(used));
+    for (int k = 0; k < NU; ++k) {
+        int best = -1;
+        for (int e = 0; e < NE; ++e) if (!used[e] && (best < 0 || p[e] > p[best])) best = e;
+        used[best] = true;
+        sel[k] = best;
+        w[k] = p[best];
+        wsum += w[k];
+    }
+    if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+
+    float acc[n], out[n];
+    memset(acc, 0, sizeof(acc));
+    for (int k = 0; k < NU; ++k) {
+        swiglu_expert(&L->gate_exps, &L->up_exps, &L->down_exps, sel[k], x, out, hp->n_ff_exp);
+        const float wk = w[k] / wsum;
+        for (int i = 0; i < n; ++i) acc[i] += wk * out[i];
+    }
+    CAP("ffn_moe_out", il, acc, n);
+
+    swiglu_expert(&L->gate_shexp, &L->up_shexp, &L->down_shexp, 0, x, out, hp->n_ff_shexp);
+    const float sg = sigmoidf(dot(L->shexp_gate, x, n));
+    for (int i = 0; i < n; ++i) out[i] *= sg;
+    CAP("ffn_shexp_gated", il, out, n);
+
+    for (int i = 0; i < n; ++i) y[i] = acc[i] + out[i];
+    CAP("ffn_out", il, y, n);
+}
+
+// engram: gather n-gram hash rows, gate them per stream, then a dilated causal conv
+static void ple(const model * m, seq_state * st, int il, int tok, float * R, capture_fn cap, void * cap_ud) {
+    const hparams * hp = &m->hp;
+    const layer_w * L = &m->layers[il];
+    const int hc = hp->hc, n = hp->n_embd, hcd = hc * n;
+    const int NG = hp->ple_ngram, NH = hp->ple_n_heads, HD = hp->ple_head_dim;
+
+    int64_t ctx[MAX_NGRAM];
+    ctx[0] = tok;
+    bool cut = false;
+    for (int s = 1; s < NG; ++s) {
+        const int t = cut ? -1 : st->prev_tok[s - 1];
+        cut = cut || t < 0 || t == hp->ple_eos;
+        ctx[s] = cut ? hp->ple_eos : t;
+    }
+
+    float emb[NH * HD];
+    for (int ng = 2; ng <= NG; ++ng) {
+        uint64_t mixed = (uint64_t) ctx[0] * hp->ple_mult[0];
+        for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * hp->ple_mult[j];
+        for (int g = 0; g < hp->ple_heads_per_ngram; ++g) {
+            const int h = (ng - 2) * hp->ple_heads_per_ngram + g;
+            const uint64_t row = mixed % hp->ple_vocab[h] + hp->ple_offset[h];
+            dequant_row(m->ple_table.type, m->ple_table.data + row * m->ple_table.row_bytes, emb + h * HD, HD);
+        }
+    }
+    CAP("ple_embd", -1, emb, NH * HD);
+
+    float key[hcd], value[n], query[hcd];
+    matvec(&L->ple_key, 0, emb, key);
+    matvec(&L->ple_value, 0, emb, value);
+    grouped_norm(key, key, L->ple_norm_key, hc, n, hp->eps);
+    grouped_norm(query, R, L->ple_norm_query, hc, n, hp->eps);
+
+    float gate[hc], gated[hcd], normed[hcd];
+    for (int s = 0; s < hc; ++s) {
+        const float sc = dot(key + s * n, query + s * n, n) / sqrtf((float) n);
+        const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+        gate[s] = sigmoidf(sc > 0 ? mag : (sc < 0 ? -mag : 0.0f));
+        for (int e = 0; e < n; ++e) gated[s * n + e] = value[e] * gate[s];
+    }
+    CAP("ple_gate", il, gate, hc);
+    grouped_norm(normed, gated, L->ple_norm_conv, hc, n, hp->eps);
+
+    // out[c] = sum_k w[k,c] * x[c, t - (K-1-k)*NG]; the history keeps the last (K-1)*NG inputs, oldest first
+    const int K = hp->ple_kernel, n_hist = (K - 1) * NG;
+    float conv[hcd];
+    for (int c = 0; c < hcd; ++c) {
+        float w[K];
+        dequant_row(L->ple_conv1d.type, L->ple_conv1d.data + (uint64_t) c * L->ple_conv1d.row_bytes, w, K);
+        float acc = w[K - 1] * normed[c];
+        for (int k = 0; k < K - 1; ++k) {
+            const int back = (K - 1 - k) * NG;     // steps before the current token
+            acc += w[k] * st->ple_hist[(size_t) (n_hist - back) * hcd + c];
+        }
+        conv[c] = siluf(acc);
+    }
+    memmove(st->ple_hist, st->ple_hist + hcd, (size_t) (n_hist - 1) * hcd * sizeof(float));
+    memcpy(st->ple_hist + (size_t) (n_hist - 1) * hcd, normed, hcd * sizeof(float));
+    CAP("ple_conv_out", il, conv, hcd);
+
+    for (int i = 0; i < hcd; ++i) R[i] += gated[i] + conv[i];
+}
+
+void forward(const model * m, seq_state * st, int tok, float * logits, capture_fn cap, void * cap_ud) {
+    const hparams * hp = &m->hp;
+    const int n = hp->n_embd, hc = hp->hc;
+
+    float emb[n];
+    dequant_row(m->tok_embd.type, m->tok_embd.data + (uint64_t) tok * m->tok_embd.row_bytes, emb, n);
+    CAP("model.input_embed", -1, emb, n);
+
+    float R[hc * n];
+    for (int s = 0; s < hc; ++s) memcpy(R + s * n, emb, n * sizeof(float));
+
+    float mixed[n], out[n], inject[hc];
+    int ia = 0;
+    for (int il = 0; il < hp->n_layer; ++il) {
+        const layer_w * L = &m->layers[il];
+        if (L->ple) ple(m, st, il, tok, R, cap, cap_ud);
+
+        hc_mix(m, R, L->hc_attn_norm, &L->hc_attn_down_inject, &L->hc_attn_up, mixed, inject);
+        CAP("hc_mixed_attn", il, mixed, n);
+        if (L->recurrent) {
+            gdn(m, st, il, mixed, out, cap, cap_ud);
+        } else {
+            attention(m, st, il, ia++, mixed, out, cap, cap_ud);
+        }
+        hc_combine(m, R, out, inject);
+
+        hc_mix(m, R, L->hc_ffn_norm, &L->hc_ffn_down_inject, &L->hc_ffn_up, mixed, inject);
+        CAP("hc_mixed", il, mixed, n);
+        moe(m, il, mixed, out, cap, cap_ud);
+        hc_combine(m, R, out, inject);
+        CAP("l_last", il, R, hc * n);
+    }
+
+    hc_mix(m, R, m->hc_head_norm, &m->hc_head_down, &m->hc_head_up, mixed, NULL);
+    CAP("result_norm", -1, mixed, n);
+    matvec(&m->output, 0, mixed, logits);
+    CAP("result_output", -1, logits, hp->n_vocab);
+
+    for (int i = MAX_NGRAM - 1; i > 0; --i) st->prev_tok[i] = st->prev_tok[i - 1];
+    st->prev_tok[0] = tok;
+    st->pos++;
+}
+#include "gguf.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct { const char * name; int64_t blck; uint64_t size; } gtype_info;
+
+static const gtype_info GTYPES[GT_COUNT] = {
+    [GT_F32] = {"f32", 1, 4},          [GT_F16] = {"f16", 1, 2},          [GT_BF16] = {"bf16", 1, 2},
+    [GT_Q4_0] = {"q4_0", 32, 18},      [GT_Q4_1] = {"q4_1", 32, 20},      [GT_Q5_0] = {"q5_0", 32, 22},
+    [GT_Q5_1] = {"q5_1", 32, 24},      [GT_Q8_0] = {"q8_0", 32, 34},      [GT_Q8_1] = {"q8_1", 32, 36},
+    [GT_Q2_K] = {"q2_K", 256, 84},     [GT_Q3_K] = {"q3_K", 256, 110},    [GT_Q4_K] = {"q4_K", 256, 144},
+    [GT_Q5_K] = {"q5_K", 256, 176},    [GT_Q6_K] = {"q6_K", 256, 210},    [GT_Q8_K] = {"q8_K", 256, 292},
+    [GT_IQ2_XXS] = {"iq2_xxs", 256, 66}, [GT_IQ2_XS] = {"iq2_xs", 256, 74}, [GT_IQ3_XXS] = {"iq3_xxs", 256, 98},
+    [GT_IQ1_S] = {"iq1_s", 256, 50},   [GT_IQ4_NL] = {"iq4_nl", 32, 18},  [GT_IQ3_S] = {"iq3_s", 256, 110},
+    [GT_IQ2_S] = {"iq2_s", 256, 82},   [GT_IQ4_XS] = {"iq4_xs", 256, 136}, [GT_IQ1_M] = {"iq1_m", 256, 56},
+    [GT_I8] = {"i8", 1, 1},            [GT_I16] = {"i16", 1, 2},          [GT_I32] = {"i32", 1, 4},
+    [GT_I64] = {"i64", 1, 8},          [GT_F64] = {"f64", 1, 8},          [GT_TQ1_0] = {"tq1_0", 256, 54},
+    [GT_TQ2_0] = {"tq2_0", 256, 66},   [GT_MXFP4] = {"mxfp4", 32, 17},    [GT_NVFP4] = {"nvfp4", 64, 36},
+    [GT_Q1_0] = {"q1_0", 128, 18},     [GT_Q2_0] = {"q2_0", 64, 18},      [GT_F8_E4M3] = {"f8_e4m3", 1, 1},
+};
+
+const char * gtype_name(uint32_t t) {
+    return t < GT_COUNT && GTYPES[t].name ? GTYPES[t].name : "?";
+}
+
+int64_t gtype_block(uint32_t t) {
+    return t < GT_COUNT ? GTYPES[t].blck : 0;
+}
+
+uint64_t gtype_row_bytes(uint32_t t, int64_t n) {
+    if (t >= GT_COUNT || GTYPES[t].blck == 0) {
+        return 0;
+    }
+    return (uint64_t) (n / GTYPES[t].blck) * GTYPES[t].size;
+}
+
+// bounds-checked cursor over one mapping
+typedef struct { const uint8_t * p; const uint8_t * end; bool ok; } cursor;
+
+static const uint8_t * take(cursor * c, size_t n) {
+    if (!c->ok || (size_t) (c->end - c->p) < n) {
+        c->ok = false;
+        return NULL;
+    }
+    const uint8_t * r = c->p;
+    c->p += n;
+    return r;
+}
+
+static uint32_t rd_u32(cursor * c) { uint32_t v = 0; const uint8_t * p = take(c, 4); if (p) memcpy(&v, p, 4); return v; }
+static uint64_t rd_u64(cursor * c) { uint64_t v = 0; const uint8_t * p = take(c, 8); if (p) memcpy(&v, p, 8); return v; }
+
+static size_t vtype_size(uint32_t t) {
+    switch (t) {
+        case GV_U8: case GV_I8: case GV_BOOL: return 1;
+        case GV_U16: case GV_I16: return 2;
+        case GV_U32: case GV_I32: case GV_F32: return 4;
+        case GV_U64: case GV_I64: case GV_F64: return 8;
+        default: return 0;
+    }
+}
+
+static void skip_value(cursor * c, uint32_t t) {
+    if (t == GV_STR) {
+        uint64_t n = rd_u64(c);
+        take(c, n);
+        return;
+    }
+    size_t s = vtype_size(t);
+    if (s == 0) {
+        c->ok = false;
+        return;
+    }
+    take(c, s);
+}
+
+static bool map_file(gguf_shard * s, const char * path) {
+    snprintf(s->path, sizeof(s->path), "%s", path);
+    s->fd = open(path, O_RDONLY);
+    if (s->fd < 0) {
+        fprintf(stderr, "gguf: cannot open %s\n", path);
+        return false;
+    }
+    struct stat st;
+    if (fstat(s->fd, &st) != 0) {
+        close(s->fd);
+        return false;
+    }
+    s->size = (size_t) st.st_size;
+    s->base = mmap(NULL, s->size, PROT_READ, MAP_SHARED, s->fd, 0);
+    if (s->base == MAP_FAILED) {
+        fprintf(stderr, "gguf: mmap failed for %s\n", path);
+        close(s->fd);
+        return false;
+    }
+    return true;
+}
+
+// parses one shard; kv is kept only for shard 0
+static bool parse_shard(gguf_model * m, int si) {
+    gguf_shard * s = &m->shards[si];
+    cursor c = { s->base, s->base + s->size, true };
+
+    const uint8_t * magic = take(&c, 4);
+    if (!magic || memcmp(magic, "GGUF", 4) != 0) {
+        fprintf(stderr, "gguf: %s is not a GGUF file\n", s->path);
+        return false;
+    }
+    uint32_t version = rd_u32(&c);
+    if (version < 2) {
+        fprintf(stderr, "gguf: version %u is too old\n", version);
+        return false;
+    }
+    uint64_t n_tensors = rd_u64(&c);
+    uint64_t n_kv      = rd_u64(&c);
+
+    gguf_kv * kv = calloc(n_kv ? n_kv : 1, sizeof(gguf_kv));
+    uint64_t alignment = 32;
+
+    for (uint64_t i = 0; i < n_kv && c.ok; ++i) {
+        gguf_kv * e = &kv[i];
+        e->name_len = rd_u64(&c);
+        e->name = (const char *) take(&c, e->name_len);
+        e->type = rd_u32(&c);
+        if (e->type == GV_ARR) {
+            e->arr_type = rd_u32(&c);
+            e->arr_n    = rd_u64(&c);
+            e->data     = c.p;
+            for (uint64_t j = 0; j < e->arr_n && c.ok; ++j) {
+                skip_value(&c, e->arr_type);
+            }
+        } else {
+            e->data = c.p;
+            skip_value(&c, e->type);
+        }
+        if (c.ok && e->type == GV_U32 && e->name_len == 17 && memcmp(e->name, "general.alignment", 17) == 0) {
+            memcpy(&alignment, e->data, 4);
+            alignment &= 0xffffffffu;
+        }
+    }
+    if (!c.ok) {
+        fprintf(stderr, "gguf: truncated metadata in %s\n", s->path);
+        free(kv);
+        return false;
+    }
+
+    uint64_t base_t = m->n_tensors;
+    m->tensors = realloc(m->tensors, (base_t + n_tensors) * sizeof(gguf_tensor));
+    uint64_t * offs = calloc(n_tensors ? n_tensors : 1, sizeof(uint64_t));
+
+    for (uint64_t i = 0; i < n_tensors && c.ok; ++i) {
+        gguf_tensor * t = &m->tensors[base_t + i];
+        memset(t, 0, sizeof(*t));
+        uint64_t nl = rd_u64(&c);
+        const char * nm = (const char *) take(&c, nl);
+        if (!nm) break;
+        snprintf(t->name, sizeof(t->name), "%.*s", (int) nl, nm);
+        t->n_dims = rd_u32(&c);
+        if (t->n_dims > 4) { c.ok = false; break; }
+        for (int d = 0; d < 4; ++d) t->ne[d] = 1;
+        for (uint32_t d = 0; d < t->n_dims; ++d) t->ne[d] = (int64_t) rd_u64(&c);
+        t->type  = rd_u32(&c);
+        offs[i]  = rd_u64(&c);
+        t->shard = si;
+        int64_t rows = t->ne[1] * t->ne[2] * t->ne[3];
+        t->nbytes = gtype_row_bytes(t->type, t->ne[0]) * (uint64_t) rows;
+    }
+    if (!c.ok) {
+        fprintf(stderr, "gguf: truncated tensor table in %s\n", s->path);
+        free(kv); free(offs);
+        return false;
+    }
+
+    uint64_t hdr = (uint64_t) (c.p - s->base);
+    uint64_t data_start = (hdr + alignment - 1) / alignment * alignment;
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        gguf_tensor * t = &m->tensors[base_t + i];
+        uint64_t off = data_start + offs[i];
+        if (t->nbytes == 0 || off + t->nbytes > s->size) {
+            fprintf(stderr, "gguf: tensor %s (type %s) is out of bounds or of unknown size\n", t->name, gtype_name(t->type));
+            free(kv); free(offs);
+            return false;
+        }
+        t->data = s->base + off;
+    }
+    free(offs);
+    m->n_tensors = base_t + n_tensors;
+
+    if (si == 0) {
+        m->kv = kv;
+        m->n_kv = n_kv;
+    } else {
+        free(kv);
+    }
+    return true;
+}
+
+bool gguf_open(gguf_model * m, const char * path) {
+    memset(m, 0, sizeof(*m));
+    if (!map_file(&m->shards[0], path)) return false;
+    m->n_shards = 1;
+    if (!parse_shard(m, 0)) return false;
+
+    uint32_t split_count = 1;
+    gguf_get_u32(m, "split.count", &split_count);
+    if (split_count > 16) {
+        fprintf(stderr, "gguf: too many shards (%u)\n", split_count);
+        return false;
+    }
+
+    // shard names follow <prefix>-00001-of-0000N.gguf
+    if (split_count > 1) {
+        const char * tag = strstr(path, "-00001-of-");
+        if (!tag) {
+            fprintf(stderr, "gguf: open shard 1 of the split (got %s)\n", path);
+            return false;
+        }
+        for (uint32_t i = 2; i <= split_count; ++i) {
+            char p[1024];
+            snprintf(p, sizeof(p), "%s", path);
+            char num[8];
+            snprintf(num, sizeof(num), "%05u", i);
+            memcpy(p + (tag - path) + 1, num, 5);
+            if (!map_file(&m->shards[m->n_shards], p)) return false;
+            m->n_shards++;
+            if (!parse_shard(m, m->n_shards - 1)) return false;
+        }
+    }
+    return true;
+}
+
+void gguf_close(gguf_model * m) {
+    for (int i = 0; i < m->n_shards; ++i) {
+        munmap(m->shards[i].base, m->shards[i].size);
+        close(m->shards[i].fd);
+    }
+    free(m->kv);
+    free(m->tensors);
+    memset(m, 0, sizeof(*m));
+}
+
+const gguf_kv * gguf_find_kv(const gguf_model * m, const char * key) {
+    size_t n = strlen(key);
+    for (uint64_t i = 0; i < m->n_kv; ++i) {
+        if (m->kv[i].name_len == n && memcmp(m->kv[i].name, key, n) == 0) return &m->kv[i];
+    }
+    return NULL;
+}
+
+const gguf_tensor * gguf_find_tensor(const gguf_model * m, const char * name) {
+    for (uint64_t i = 0; i < m->n_tensors; ++i) {
+        if (strcmp(m->tensors[i].name, name) == 0) return &m->tensors[i];
+    }
+    return NULL;
+}
+
+static bool read_int(uint32_t t, const uint8_t * p, uint64_t * out) {
+    switch (t) {
+        case GV_U8:  *out = *p; return true;
+        case GV_I8:  *out = (uint64_t) (int64_t) *(const int8_t *) p; return true;
+        case GV_BOOL:*out = *p; return true;
+        case GV_U16: { uint16_t v; memcpy(&v, p, 2); *out = v; return true; }
+        case GV_I16: { int16_t v;  memcpy(&v, p, 2); *out = (uint64_t) (int64_t) v; return true; }
+        case GV_U32: { uint32_t v; memcpy(&v, p, 4); *out = v; return true; }
+        case GV_I32: { int32_t v;  memcpy(&v, p, 4); *out = (uint64_t) (int64_t) v; return true; }
+        case GV_U64: case GV_I64: memcpy(out, p, 8); return true;
+        default: return false;
+    }
+}
+
+bool gguf_get_u32(const gguf_model * m, const char * key, uint32_t * out) {
+    const gguf_kv * kv = gguf_find_kv(m, key);
+    uint64_t v;
+    if (!kv || kv->type == GV_ARR || !read_int(kv->type, kv->data, &v)) return false;
+    *out = (uint32_t) v;
+    return true;
+}
+
+bool gguf_get_f32(const gguf_model * m, const char * key, float * out) {
+    const gguf_kv * kv = gguf_find_kv(m, key);
+    if (!kv) return false;
+    if (kv->type == GV_F32) { memcpy(out, kv->data, 4); return true; }
+    if (kv->type == GV_F64) { double d; memcpy(&d, kv->data, 8); *out = (float) d; return true; }
+    return false;
+}
+
+bool gguf_get_str(const gguf_model * m, const char * key, char * out, size_t cap) {
+    const gguf_kv * kv = gguf_find_kv(m, key);
+    if (!kv || kv->type != GV_STR || cap == 0) return false;
+    uint64_t n; memcpy(&n, kv->data, 8);
+    snprintf(out, cap, "%.*s", (int) n, (const char *) kv->data + 8);
+    return true;
+}
+
+int64_t gguf_get_arr_u64(const gguf_model * m, const char * key, uint64_t * out, size_t cap) {
+    const gguf_kv * kv = gguf_find_kv(m, key);
+    if (!kv) return -1;
+    if (kv->type != GV_ARR) {
+        uint64_t v;
+        if (!read_int(kv->type, kv->data, &v)) return -1;
+        if (cap > 0) out[0] = v;
+        return 1;
+    }
+    size_t s = vtype_size(kv->arr_type);
+    if (s == 0) return -1;
+    for (uint64_t i = 0; i < kv->arr_n && i < cap; ++i) {
+        if (!read_int(kv->arr_type, kv->data + i * s, &out[i])) return -1;
+    }
+    return (int64_t) kv->arr_n;
+}
+
+static void print_scalar(uint32_t t, const uint8_t * p) {
+    uint64_t v;
+    if (t == GV_F32) { float f; memcpy(&f, p, 4); printf("%g", f); }
+    else if (t == GV_F64) { double d; memcpy(&d, p, 8); printf("%g", d); }
+    else if (t == GV_STR) {
+        uint64_t n; memcpy(&n, p, 8);
+        printf("\"%.*s%s\"", (int) (n > 60 ? 60 : n), (const char *) p + 8, n > 60 ? "..." : "");
+    }
+    else if (t == GV_I8 || t == GV_I16 || t == GV_I32 || t == GV_I64) { read_int(t, p, &v); printf("%lld", (long long) v); }
+    else if (read_int(t, p, &v)) printf("%llu", (unsigned long long) v);
+    else printf("?");
+}
+
+void gguf_print_kv(const gguf_kv * kv) {
+    printf("%-52.*s ", (int) kv->name_len, kv->name);
+    if (kv->type != GV_ARR) {
+        print_scalar(kv->type, kv->data);
+        printf("\n");
+        return;
+    }
+    printf("[%llu] ", (unsigned long long) kv->arr_n);
+    if (kv->arr_type == GV_STR) {
+        const uint8_t * p = kv->data;
+        for (uint64_t i = 0; i < kv->arr_n && i < 4; ++i) {
+            print_scalar(GV_STR, p);
+            uint64_t n; memcpy(&n, p, 8);
+            p += 8 + n;
+            printf(" ");
+        }
+    } else {
+        size_t s = vtype_size(kv->arr_type);
+        for (uint64_t i = 0; i < kv->arr_n && i < 8 && s; ++i) {
+            print_scalar(kv->arr_type, kv->data + i * s);
+            printf(" ");
+        }
+    }
+    if (kv->arr_n > 8) printf("...");
+    printf("\n");
+}
+#include "gpu.h"
+#include "metal.h"
+#include "quant.h"
+
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+// a weight on the GPU: buffer + byte offset, and its matrix shape
+typedef struct {
+    mtl_buf * b;
+    size_t   off;
+    uint32_t type, ne0, ne1;
+    uint64_t rb;
+} gw;
+
+// where one expert matrix comes from in the file, and where it goes inside a cache slot
+typedef struct {
+    const uint8_t * src;   // expert 0, in the mapping
+    int      fd;           // the shard, opened again without the page cache
+    uint64_t file_off;     // expert 0, in the shard file
+    uint64_t bytes;        // per expert
+    uint64_t slot_off;
+    uint32_t type, ne0, ne1;
+    uint64_t rb;
+} exp_part;
+
+typedef struct {
+    gw hc_attn_norm, hc_attn_di, hc_attn_up, hc_ffn_norm, hc_ffn_di, hc_ffn_up;
+    gw qkv_gate, beta_alpha, conv1d, dt, ssm_a, ssm_norm, ssm_out;
+    gw wq, wk, wv, wo, q_norm, k_norm;
+    gw ple_key, ple_value, ple_nk, ple_nq, ple_nc, ple_conv;
+    gw router, shg, gate_sh, up_sh, down_sh;
+    exp_part ex[3];        // gate, up, down
+    int ia;                // index among the attention layers
+} glayer;
+
+typedef struct { uint64_t w_off; uint32_t x_off, y_off; } mv_entry;
+
+// activation offsets, in floats, inside one scratch buffer
+typedef struct {
+    size_t R, xn, lo, hgate, mixed, out, qkvz, ba, conv, bg, o, qg, kx, vx, qr, ao, rlog, shl;
+    size_t G, U, Hh, dd, ew, ple_emb, pkey, pval, pq, pgate, logits, total;
+} act_layout;
+
+struct gpu_ctx {
+    const model * m;
+    int n_ctx, pos;
+
+    mtl_buf * dense;
+    mtl_buf * act;
+    mtl_buf * slots;
+    mtl_buf * gdn_conv, * gdn_state, * kv_k, * kv_v, * ple_hist, * snap;
+    act_layout a;
+    glayer L[MAX_LAYERS];
+    gw hc_head_norm, hc_head_down, hc_head_up, output;
+
+    // expert cache
+    uint64_t slot_size;
+    int n_slots, n_filled;
+    int * slot_of;          // [n_layer * n_expert] -> slot or -1
+    int * owner;            // [n_slots] -> layer * n_expert + expert
+    uint64_t * last_use;    // [n_slots]
+    uint8_t * pf_flag;      // [n_slots] loaded by a prefetch and not used yet
+    uint64_t tick;
+
+    // this layer's routing
+    int sel[16], sel_slot[16];
+    mtl_buf * ent;          // batched expert products: gate, up, down entries of the current layer
+    uint64_t ev;            // shared-event value at the start of the next token
+
+    int k_norm, k_hc_act, k_hc_collapse, k_hc_combine, k_gdn_conv, k_gdn_step, k_mul_sigmoid;
+    int k_attn_prep, k_attn_decode, k_swiglu, k_moe_sum, k_ple_gate, k_ple_apply, k_copy;
+
+    // many-token path
+    int T_max;
+    mtl_buf * bact, * bint;  // float activations [T][...]; ints: pair ids, token ids, expert entries
+    struct { size_t R, xn, lo, hgate, mixed, out, qkvz, ba, conv, bg, o, qg, kx, vx, qr, ao, rlog, shl,
+                    G, Hh, U, dd, ew, ple_emb, pkey, pval, pq, pgate, logits; } b;
+    struct { size_t pair, ids, iota, ent; } bi;
+    int bk_norm, bk_hc_act, bk_hc_collapse, bk_hc_combine, bk_gdn_conv, bk_gdn_step, bk_mul_sigmoid;
+    int bk_attn_prep, bk_attn, bk_moe, bk_ple_gate, bk_ple_apply;
+
+    gpu_stats st;
+};
+
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+// ---- dense upload: first collect every tensor, then one buffer and one copy each
+
+typedef struct { gw * dst; const void * src; uint64_t bytes; } upload;
+typedef struct { upload * u; int n, cap; uint64_t total; } upload_list;
+
+static void up_add(upload_list * ul, gw * dst, const void * src, uint64_t bytes, uint32_t type, int64_t ne0, int64_t ne1) {
+    if (ul->n == ul->cap) { ul->cap = ul->cap ? 2 * ul->cap : 512; ul->u = realloc(ul->u, ul->cap * sizeof(upload)); }
+    dst->off = ul->total;
+    dst->type = type;
+    dst->ne0 = (uint32_t) ne0;
+    dst->ne1 = (uint32_t) ne1;
+    dst->rb = gtype_row_bytes(type, ne0);
+    ul->u[ul->n++] = (upload) { dst, src, bytes };
+    ul->total += (bytes + 255) / 256 * 256;
+}
+
+static void up_w(upload_list * ul, gw * dst, const wmat * w) {
+    up_add(ul, dst, w->data, w->row_bytes * w->ne1 * (w->ne2 ? w->ne2 : 1), w->type, w->ne0, w->ne1);
+}
+
+static void up_f(upload_list * ul, gw * dst, const float * p, int64_t n_in, int64_t n_rows) {
+    up_add(ul, dst, p, (uint64_t) n_in * n_rows * 4, GT_F32, n_in, n_rows);
+}
+
+// one uncached descriptor per shard, so expert loads are large direct SSD reads
+static int g_nocache_fd[16] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+
+static void locate(const model * m, const uint8_t * p, int * fd, uint64_t * off) {
+    for (int i = 0; i < m->file.n_shards; ++i) {
+        const gguf_shard * s = &m->file.shards[i];
+        if (p >= s->base && p < s->base + s->size) {
+            if (g_nocache_fd[i] < 0) {
+                g_nocache_fd[i] = open(s->path, O_RDONLY);
+                if (g_nocache_fd[i] >= 0 && !getenv("Q4M_PAGE_CACHE")) fcntl(g_nocache_fd[i], F_NOCACHE, 1);
+            }
+            *fd = g_nocache_fd[i];
+            *off = (uint64_t) (p - s->base);
+            return;
+        }
+    }
+    *fd = -1;
+    *off = 0;
+}
+
+static void set_part(const model * m, exp_part * e, const wmat * w, uint64_t slot_off) {
+    locate(m, w->data, &e->fd, &e->file_off);
+    e->src = w->data;
+    e->type = w->type;
+    e->ne0 = (uint32_t) w->ne0;
+    e->ne1 = (uint32_t) w->ne1;
+    e->rb = w->row_bytes;
+    e->bytes = w->row_bytes * w->ne1;
+    e->slot_off = slot_off;
+}
+
+static bool batch_init(gpu_ctx * g, int T_max);
+
+gpu_ctx * gpu_create(const model * m, int n_ctx, double cache_gb) {
+    const hparams * hp = &m->hp;
+
+    mtl_info mi;
+    if (!mtl_init(&mi)) return NULL;
+
+    gpu_ctx * g = calloc(1, sizeof(*g));
+    g->m = m;
+    g->n_ctx = n_ctx;
+    const int n = hp->n_embd, hcd = hp->hc * n;
+
+    upload_list ul = {0};
+    int n_attn = 0;
+    uint64_t slot = 0;
+    for (int il = 0; il < hp->n_layer; ++il) {
+        const layer_w * W = &m->layers[il];
+        glayer * L = &g->L[il];
+        up_f(&ul, &L->hc_attn_norm, W->hc_attn_norm, hcd, 1);
+        up_w(&ul, &L->hc_attn_di, &W->hc_attn_down_inject);
+        up_w(&ul, &L->hc_attn_up, &W->hc_attn_up);
+        up_f(&ul, &L->hc_ffn_norm, W->hc_ffn_norm, hcd, 1);
+        up_w(&ul, &L->hc_ffn_di, &W->hc_ffn_down_inject);
+        up_w(&ul, &L->hc_ffn_up, &W->hc_ffn_up);
+        if (W->recurrent) {
+            up_w(&ul, &L->qkv_gate, &W->qkv_gate);
+            up_w(&ul, &L->beta_alpha, &W->beta_alpha);
+            up_f(&ul, &L->conv1d, W->conv1d, hp->d_conv, hp->conv_dim);
+            up_f(&ul, &L->dt, W->dt_bias, hp->n_v_heads, 1);
+            up_f(&ul, &L->ssm_a, W->ssm_a, hp->n_v_heads, 1);
+            up_f(&ul, &L->ssm_norm, W->ssm_norm, hp->d_state, 1);
+            up_w(&ul, &L->ssm_out, &W->ssm_out);
+        } else {
+            L->ia = n_attn++;
+            up_w(&ul, &L->wq, &W->wq);
+            up_w(&ul, &L->wk, &W->wk);
+            up_w(&ul, &L->wv, &W->wv);
+            up_w(&ul, &L->wo, &W->wo);
+            up_f(&ul, &L->q_norm, W->q_norm, hp->head_dim, 1);
+            up_f(&ul, &L->k_norm, W->k_norm, hp->head_dim, 1);
+        }
+        if (W->ple) {
+            up_w(&ul, &L->ple_key, &W->ple_key);
+            up_w(&ul, &L->ple_value, &W->ple_value);
+            up_f(&ul, &L->ple_nk, W->ple_norm_key, hcd, 1);
+            up_f(&ul, &L->ple_nq, W->ple_norm_query, hcd, 1);
+            up_f(&ul, &L->ple_nc, W->ple_norm_conv, hcd, 1);
+            up_w(&ul, &L->ple_conv, &W->ple_conv1d);
+        }
+        up_f(&ul, &L->router, W->router, n, hp->n_expert);
+        up_f(&ul, &L->shg, W->shexp_gate, n, 1);
+        up_w(&ul, &L->gate_sh, &W->gate_shexp);
+        up_w(&ul, &L->up_sh, &W->up_shexp);
+        up_w(&ul, &L->down_sh, &W->down_shexp);
+
+        set_part(m, &L->ex[0], &W->gate_exps, 0);
+        set_part(m, &L->ex[1], &W->up_exps, (L->ex[0].bytes + 255) / 256 * 256);
+        set_part(m, &L->ex[2], &W->down_exps, L->ex[1].slot_off + (L->ex[1].bytes + 255) / 256 * 256);
+        const uint64_t need = L->ex[2].slot_off + (L->ex[2].bytes + 255) / 256 * 256;
+        if (need > slot) slot = need;
+    }
+    up_f(&ul, &g->hc_head_norm, m->hc_head_norm, hcd, 1);
+    up_w(&ul, &g->hc_head_down, &m->hc_head_down);
+    up_w(&ul, &g->hc_head_up, &m->hc_head_up);
+    up_w(&ul, &g->output, &m->output);
+
+    const double t0 = now_s();
+    g->dense = mtl_alloc(ul.total);
+    if (!g->dense) { fprintf(stderr, "gpu: cannot allocate %.2f GB for dense weights\n", ul.total / 1e9); return NULL; }
+    uint8_t * dst = mtl_contents(g->dense);
+    const upload * U = ul.u;
+    mtl_buf * dense = g->dense;
+    dispatch_apply((size_t) ul.n, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        memcpy(dst + U[i].dst->off, U[i].src, U[i].bytes);
+        U[i].dst->b = dense;
+    });
+    fprintf(stderr, "gpu: %.2f GB of dense weights uploaded in %.1f s\n", ul.total / 1e9, now_s() - t0);
+    g->st.dense_gb = ul.total / 1e9;
+    free(ul.u);
+
+    // expert cache
+    g->slot_size = slot;
+    const int n_total = hp->n_layer * hp->n_expert;
+    g->n_slots = (int) (cache_gb * 1e9 / slot);
+    if (g->n_slots > n_total) g->n_slots = n_total;
+    if (g->n_slots < 2 * hp->n_expert_used) g->n_slots = 2 * hp->n_expert_used;
+    g->slots = mtl_alloc((size_t) g->n_slots * slot);
+    if (!g->slots) { fprintf(stderr, "gpu: cannot allocate the expert cache\n"); return NULL; }
+    g->slot_of = malloc(n_total * sizeof(int));
+    for (int i = 0; i < n_total; ++i) g->slot_of[i] = -1;
+    g->owner = malloc(g->n_slots * sizeof(int));
+    g->last_use = calloc(g->n_slots, sizeof(uint64_t));
+    g->pf_flag = calloc(g->n_slots, 1);
+    g->st.n_slots = g->n_slots;
+    g->st.cache_gb = (double) g->n_slots * slot / 1e9;
+    fprintf(stderr, "gpu: expert cache %d slots x %.2f MB = %.2f GB (%.0f%% of all experts)\n",
+            g->n_slots, slot / 1e6, g->st.cache_gb, 100.0 * g->n_slots / n_total);
+
+    // activations
+    act_layout * a = &g->a;
+    size_t o = 0;
+#define A(f, cnt) do { a->f = o; o += ((size_t) (cnt) + 63) / 64 * 64; } while (0)
+    const int ff = hp->n_ff_exp > hp->n_ff_shexp ? hp->n_ff_exp : hp->n_ff_shexp;
+    const int NU1 = hp->n_expert_used + 1;
+    A(R, hcd); A(xn, hcd); A(lo, 1024); A(hgate, hcd); A(mixed, n); A(out, n);
+    A(qkvz, hp->conv_dim + hp->value_dim); A(ba, 2 * hp->n_v_heads); A(conv, hp->conv_dim); A(bg, 2 * hp->n_v_heads);
+    A(o, hp->value_dim); A(qg, 2 * hp->n_head * hp->head_dim); A(kx, hp->n_head_kv * hp->head_dim);
+    A(vx, hp->n_head_kv * hp->head_dim); A(qr, hp->n_head * hp->head_dim); A(ao, hp->n_head * hp->head_dim);
+    A(rlog, hp->n_expert); A(shl, 4); A(G, NU1 * ff); A(U, NU1 * ff); A(Hh, NU1 * ff); A(dd, NU1 * n);
+    A(ew, 16); A(ple_emb, hp->ple_n_heads * hp->ple_head_dim); A(pkey, hcd); A(pval, n); A(pq, hcd); A(pgate, 16);
+    A(logits, hp->n_vocab);
+#undef A
+    a->total = o;
+    g->act = mtl_alloc(o * 4);
+
+    // per-sequence state
+    g->gdn_conv  = mtl_alloc((size_t) hp->n_layer * (hp->d_conv - 1) * hp->conv_dim * 4);
+    g->gdn_state = mtl_alloc((size_t) hp->n_layer * hp->n_v_heads * hp->d_state * hp->d_state * 4);
+    g->kv_k = mtl_alloc((size_t) (n_attn ? n_attn : 1) * n_ctx * hp->n_head_kv * hp->head_dim * 4);
+    g->kv_v = mtl_alloc((size_t) (n_attn ? n_attn : 1) * n_ctx * hp->n_head_kv * hp->head_dim * 4);
+    g->ple_hist = mtl_alloc((size_t) (hp->ple_kernel - 1) * hp->ple_ngram * hcd * 4);
+    g->snap = mtl_alloc((size_t) hp->n_layer * hcd * 4);
+    g->ent = mtl_alloc(64 * sizeof(mv_entry));
+    g->ev = mtl_event_value();
+    memset(mtl_contents(g->gdn_conv), 0, mtl_size(g->gdn_conv));
+    memset(mtl_contents(g->gdn_state), 0, mtl_size(g->gdn_state));
+    memset(mtl_contents(g->ple_hist), 0, mtl_size(g->ple_hist));
+
+    g->k_norm = mtl_kernel("rmsnorm_g");
+    g->k_hc_act = mtl_kernel("hc_act");
+    g->k_hc_collapse = mtl_kernel("hc_collapse");
+    g->k_hc_combine = mtl_kernel("hc_combine");
+    g->k_gdn_conv = mtl_kernel("gdn_conv");
+    g->k_gdn_step = mtl_kernel("gdn_step");
+    g->k_mul_sigmoid = mtl_kernel("mul_sigmoid");
+    g->k_attn_prep = mtl_kernel("attn_prep");
+    g->k_attn_decode = mtl_kernel("attn_decode");
+    g->k_swiglu = mtl_kernel("swiglu");
+    g->k_moe_sum = mtl_kernel("moe_sum");
+    g->k_ple_gate = mtl_kernel("ple_gate");
+    g->k_ple_apply = mtl_kernel("ple_apply");
+    g->k_copy = mtl_kernel("copy_f32");
+    if (g->k_norm < 0 || g->k_ple_apply < 0 || g->k_copy < 0) return NULL;
+    if (!batch_init(g, 512)) return NULL;
+    return g;
+}
+
+void gpu_free(gpu_ctx * g) {
+    if (!g) return;
+    mtl_free(g->dense); mtl_free(g->act); mtl_free(g->slots);
+    mtl_free(g->gdn_conv); mtl_free(g->gdn_state); mtl_free(g->kv_k); mtl_free(g->kv_v);
+    mtl_free(g->ple_hist); mtl_free(g->snap); mtl_free(g->ent); mtl_free(g->bact); mtl_free(g->bint);
+    free(g->slot_of); free(g->owner); free(g->last_use); free(g->pf_flag);
+    free(g);
+}
+
+gpu_stats gpu_get_stats(const gpu_ctx * g) {
+    gpu_stats s = g->st;
+    s.dispatches = mtl_dispatch_count();
+    return s;
+}
+
+// ---- encoding helpers
+
+static inline mtl_arg A(gpu_ctx * g, size_t off) { return (mtl_arg) { g->act, off * 4 }; }
+static inline mtl_arg W(const gw * w) { return (mtl_arg) { w->b, w->off }; }
+
+static void mv(gpu_ctx * g, const gw * w, size_t x, size_t y) {
+    mtl_matvec(w->type, w->b, w->off, w->rb, w->ne0, w->ne1, g->act, x * 4, g->act, y * 4);
+}
+
+typedef struct { uint32_t n, x_stride, y_stride, w_stride, has_w, l2; float eps; } norm_params;
+typedef struct { uint32_t n, hc, n_lo; } hc_params;
+
+static void norm(gpu_ctx * g, mtl_arg x, mtl_arg w, mtl_arg y, uint32_t n, uint32_t groups,
+                 uint32_t xs, uint32_t ys, uint32_t ws, bool has_w, bool l2) {
+    const norm_params p = { n, xs, ys, ws, has_w, l2, g->m->hp.eps };
+    const mtl_arg args[3] = { x, w, y };
+    mtl_run(g->k_norm, args, 3, &p, sizeof(p), NULL, 0, groups, n >= 256 ? 256 : 128);
+}
+
+static uint32_t groups_of(uint32_t n, uint32_t tg) { return (n + tg - 1) / tg; }
+
+// the hc mixer: R -> mixed, inject logits left at lo + hc_lr
+static void enc_hc_mix(gpu_ctx * g, const gw * wn, const gw * wdi, const gw * wup) {
+    const hparams * hp = &g->m->hp;
+    const uint32_t n = hp->n_embd;
+    norm(g, A(g, g->a.R), W(wn), A(g, g->a.xn), n, hp->hc, n, n, n, true, false);
+    mv(g, wdi, g->a.xn, g->a.lo);
+    const hc_params p = { n, hp->hc, hp->hc_lr };
+    const mtl_arg a1[1] = { A(g, g->a.lo) };
+    mtl_run(g->k_hc_act, a1, 1, &p, sizeof(p), NULL, 0, groups_of(hp->hc_lr + hp->hc, 256), 256);
+    mv(g, wup, g->a.lo, g->a.hgate);
+    const mtl_arg a2[3] = { A(g, g->a.xn), A(g, g->a.hgate), A(g, g->a.mixed) };
+    mtl_run(g->k_hc_collapse, a2, 3, &p, sizeof(p), NULL, 0, groups_of(n, 256), 256);
+}
+
+static void enc_hc_combine(gpu_ctx * g) {
+    const hparams * hp = &g->m->hp;
+    const hc_params p = { hp->n_embd, hp->hc, hp->hc_lr };
+    const mtl_arg a[3] = { A(g, g->a.R), A(g, g->a.out), A(g, g->a.lo + hp->hc_lr) };
+    mtl_run(g->k_hc_combine, a, 3, &p, sizeof(p), NULL, 0, groups_of(hp->n_embd * hp->hc, 256), 256);
+}
+
+static void enc_gdn(gpu_ctx * g, int il) {
+    const hparams * hp = &g->m->hp;
+    const glayer * L = &g->L[il];
+    const uint32_t S = hp->d_state, C = hp->conv_dim;
+    mtl_group_begin();
+    mv(g, &L->qkv_gate, g->a.mixed, g->a.qkvz);
+    mv(g, &L->beta_alpha, g->a.mixed, g->a.ba);
+    mtl_group_end();
+
+    struct { uint32_t C, K, Hv; } cp = { C, hp->d_conv, hp->n_v_heads };
+    const mtl_arg ca[8] = {
+        A(g, g->a.qkvz), { g->gdn_conv, (size_t) il * (hp->d_conv - 1) * C * 4 }, W(&L->conv1d), A(g, g->a.conv),
+        A(g, g->a.ba), W(&L->dt), W(&L->ssm_a), A(g, g->a.bg),
+    };
+    mtl_run(g->k_gdn_conv, ca, 8, &cp, sizeof(cp), NULL, 0, groups_of(C, 256), 256);
+
+    // L2 norm of the q and k heads, which sit next to each other
+    norm(g, A(g, g->a.conv), A(g, g->a.conv), A(g, g->a.conv), S, 2 * hp->n_k_heads, S, S, 0, false, true);
+
+    struct { uint32_t S, Hk; float scale; } sp = { S, hp->n_k_heads, 1.0f / sqrtf((float) S) };
+    const uint32_t Hv = hp->n_v_heads;
+    const mtl_arg sa[6] = {
+        A(g, g->a.conv), A(g, g->a.conv + hp->key_dim), A(g, g->a.conv + 2 * hp->key_dim), A(g, g->a.bg),
+        { g->gdn_state, (size_t) il * Hv * S * S * 4 }, A(g, g->a.o),
+    };
+    mtl_run(g->k_gdn_step, sa, 6, &sp, sizeof(sp), &Hv, sizeof(Hv), Hv, S);
+
+    norm(g, A(g, g->a.o), W(&L->ssm_norm), A(g, g->a.o), S, Hv, S, S, 0, true, false);
+    const uint32_t vd = hp->value_dim;
+    const mtl_arg ma[2] = { A(g, g->a.o), A(g, g->a.qkvz + C) };
+    mtl_run(g->k_mul_sigmoid, ma, 2, &vd, sizeof(vd), NULL, 0, groups_of(vd, 256), 256);
+    mv(g, &L->ssm_out, g->a.o, g->a.out);
+}
+
+typedef struct { uint32_t D, H, Hkv, rope_dim, pos, n_kv; float base, eps, scale; } attn_params;
+typedef struct { uint32_t D, H, Hkv, rope_dim, pos0, T, n_ctx; float base, eps, scale; } battn_params;
+
+static void enc_attn(gpu_ctx * g, int il) {
+    const hparams * hp = &g->m->hp;
+    const glayer * L = &g->L[il];
+    mtl_group_begin();
+    mv(g, &L->wq, g->a.mixed, g->a.qg);
+    mv(g, &L->wk, g->a.mixed, g->a.kx);
+    mv(g, &L->wv, g->a.mixed, g->a.vx);
+    mtl_group_end();
+
+    const size_t cache_off = (size_t) L->ia * g->n_ctx * hp->n_head_kv * hp->head_dim * 4;
+    const attn_params p = { hp->head_dim, hp->n_head, hp->n_head_kv, hp->rope_dim, g->pos, g->pos + 1,
+                            hp->rope_base, hp->eps, 1.0f / sqrtf((float) hp->head_dim) };
+    const mtl_arg pa[8] = {
+        A(g, g->a.qg), A(g, g->a.kx), A(g, g->a.vx), W(&L->q_norm), W(&L->k_norm), A(g, g->a.qr),
+        { g->kv_k, cache_off }, { g->kv_v, cache_off },
+    };
+    mtl_run(g->k_attn_prep, pa, 8, &p, sizeof(p), NULL, 0, hp->n_head + hp->n_head_kv, 256);
+    const battn_params bp = { hp->head_dim, hp->n_head, hp->n_head_kv, hp->rope_dim, g->pos, 1, g->n_ctx,
+                              hp->rope_base, hp->eps, 1.0f / sqrtf((float) hp->head_dim) };
+    const mtl_arg da[5] = { A(g, g->a.qr), A(g, g->a.qg), { g->kv_k, cache_off }, { g->kv_v, cache_off }, A(g, g->a.ao) };
+    mtl_run(g->bk_attn, da, 5, &bp, sizeof(bp), NULL, 0, hp->n_head, 256);
+    mv(g, &L->wo, g->a.ao, g->a.out);
+}
+
+static void enc_ple(gpu_ctx * g, int il) {
+    const hparams * hp = &g->m->hp;
+    const glayer * L = &g->L[il];
+    const uint32_t n = hp->n_embd;
+    mtl_group_begin();
+    mv(g, &L->ple_key, g->a.ple_emb, g->a.pkey);
+    mv(g, &L->ple_value, g->a.ple_emb, g->a.pval);
+    norm(g, A(g, g->a.R), W(&L->ple_nq), A(g, g->a.pq), n, hp->hc, n, n, n, true, false);
+    mtl_group_end();
+    norm(g, A(g, g->a.pkey), W(&L->ple_nk), A(g, g->a.pkey), n, hp->hc, n, n, n, true, false);
+    const hc_params hp_ = { n, hp->hc, 0 };
+    const mtl_arg ga[3] = { A(g, g->a.pkey), A(g, g->a.pq), A(g, g->a.pgate) };
+    mtl_run(g->k_ple_gate, ga, 3, &hp_, sizeof(hp_), NULL, 0, hp->hc, 256);
+    struct { uint32_t n, hc, K, NG; float eps; } pp = { n, hp->hc, hp->ple_kernel, hp->ple_ngram, hp->eps };
+    const mtl_arg aa[6] = {
+        A(g, g->a.pval), A(g, g->a.pgate), W(&L->ple_nc), W(&L->ple_conv), { g->ple_hist, 0 }, A(g, g->a.R),
+    };
+    mtl_run(g->k_ple_apply, aa, 6, &pp, sizeof(pp), NULL, 0, hp->hc, 256);
+}
+
+// routed experts of layer il (ids already in g->sel_slot) + shared expert -> out, then the ffn combine
+static void enc_experts(gpu_ctx * g, int il) {
+    const hparams * hp = &g->m->hp;
+    const glayer * L = &g->L[il];
+    const int NU = hp->n_expert_used, ff = hp->n_ff_exp, n = hp->n_embd;
+    const exp_part * eg = &L->ex[0], * eu = &L->ex[1], * ed = &L->ex[2];
+
+    mtl_group_begin();
+    if (eg->type == eu->type && eg->ne0 == eu->ne0 && eg->ne1 == eu->ne1) {
+        mtl_matvec_id(eg->type, g->slots, eg->rb, eg->ne0, eg->ne1, g->ent, 0, 2 * NU, g->act, g->act);
+    } else {
+        mtl_matvec_id(eg->type, g->slots, eg->rb, eg->ne0, eg->ne1, g->ent, 0, NU, g->act, g->act);
+        mtl_matvec_id(eu->type, g->slots, eu->rb, eu->ne0, eu->ne1, g->ent, NU * sizeof(mv_entry), NU, g->act, g->act);
+    }
+    mv(g, &L->gate_sh, g->a.mixed, g->a.G + (size_t) NU * ff);
+    mv(g, &L->up_sh, g->a.mixed, g->a.U + (size_t) NU * ff);
+    mtl_group_end();
+
+    const uint32_t nn = (uint32_t) (NU + 1) * ff;
+    const mtl_arg sa[3] = { A(g, g->a.G), A(g, g->a.U), A(g, g->a.Hh) };
+    mtl_run(g->k_swiglu, sa, 3, &nn, sizeof(nn), NULL, 0, groups_of(nn, 256), 256);
+
+    mtl_group_begin();
+    mtl_matvec_id(ed->type, g->slots, ed->rb, ed->ne0, ed->ne1, g->ent, 2 * NU * sizeof(mv_entry), NU, g->act, g->act);
+    mv(g, &L->down_sh, g->a.Hh + (size_t) NU * ff, g->a.dd + (size_t) NU * n);
+    mtl_group_end();
+
+    struct { uint32_t n, n_used; } mp = { (uint32_t) n, (uint32_t) NU };
+    const mtl_arg ma[4] = { A(g, g->a.dd), A(g, g->a.ew), A(g, g->a.shl), A(g, g->a.out) };
+    mtl_run(g->k_moe_sum, ma, 4, &mp, sizeof(mp), NULL, 0, groups_of(n, 256), 256);
+    enc_hc_combine(g);
+}
+
+// ---- routing and the expert cache (CPU, between command buffers)
+
+// reads experts eid[i] of layer il into slot[i], in parallel direct reads
+static void load_experts(gpu_ctx * g, int il, const int * eid, const int * slot, int n) {
+    if (n == 0) return;
+    const double t0 = now_s();
+    const glayer * L = &g->L[il];
+    uint8_t * slots = mtl_contents(g->slots);
+    const uint64_t ss = g->slot_size;
+    dispatch_apply((size_t) n * 3, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        const int j = (int) (i / 3), part = (int) (i % 3);
+        const exp_part * e = &L->ex[part];
+        uint8_t * dst = slots + (size_t) slot[j] * ss + e->slot_off;
+        const uint64_t off = e->file_off + (uint64_t) eid[j] * e->bytes;
+        uint64_t done = 0;
+        while (e->fd >= 0 && done < e->bytes) {
+            const ssize_t r = pread(e->fd, dst + done, e->bytes - done, (off_t) (off + done));
+            if (r <= 0) break;
+            done += (uint64_t) r;
+        }
+        if (done < e->bytes) memcpy(dst + done, e->src + (uint64_t) eid[j] * e->bytes + done, e->bytes - done);
+    });
+    g->st.t_fill += now_s() - t0;
+}
+
+// makes experts eid[0..n) of layer il resident and returns their slots; prefetch only changes the counters.
+// slots used at the current tick are never evicted, so the layer the GPU is running stays intact.
+static void ensure(gpu_ctx * g, int il, const int * eid, int n, int * out_slot, bool prefetch) {
+    const int NE = g->m->hp.n_expert;
+    int miss_e[n], miss_s[n], n_miss = 0;
+    for (int k = 0; k < n; ++k) {
+        const int key = il * NE + eid[k];
+        int s = g->slot_of[key];
+        if (s >= 0) {
+            if (!prefetch) {
+                g->st.hits++;
+                if (g->pf_flag[s]) { g->st.prefetch_useful++; g->pf_flag[s] = 0; }
+            }
+        } else {
+            if (prefetch) g->st.prefetch_loads++; else g->st.misses++;
+            if (g->n_filled < g->n_slots) {
+                s = g->n_filled++;
+            } else {
+                s = -1;
+                for (int i = 0; i < g->n_slots; ++i) {
+                    if (g->last_use[i] == g->tick) continue;
+                    if (s < 0 || g->last_use[i] < g->last_use[s]) s = i;
+                }
+                g->slot_of[g->owner[s]] = -1;
+            }
+            g->owner[s] = key;
+            g->slot_of[key] = s;
+            g->pf_flag[s] = prefetch;
+            miss_e[n_miss] = eid[k];
+            miss_s[n_miss] = s;
+            n_miss++;
+        }
+        g->last_use[s] = g->tick;
+        if (out_slot) out_slot[k] = s;
+    }
+    load_experts(g, il, miss_e, miss_s, n_miss);
+}
+
+// top-k of a softmax over logits; weights normalized to sum 1
+static void top_k(const float * lg, int NE, int NU, int * sel, float * w) {
+    float p[NE], mx = -INFINITY, sum = 0;
+    for (int e = 0; e < NE; ++e) mx = fmaxf(mx, lg[e]);
+    for (int e = 0; e < NE; ++e) { p[e] = expf(lg[e] - mx); sum += p[e]; }
+    bool used[NE];
+    memset(used, 0, sizeof(used));
+    float wsum = 0;
+    for (int k = 0; k < NU; ++k) {
+        int best = -1;
+        for (int e = 0; e < NE; ++e) if (!used[e] && (best < 0 || p[e] > p[best])) best = e;
+        used[best] = true;
+        sel[k] = best;
+        w[k] = p[best] / sum;
+        wsum += w[k];
+    }
+    if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+    for (int k = 0; k < NU; ++k) w[k] /= wsum;
+}
+
+static void route(gpu_ctx * g, int il) {
+    const hparams * hp = &g->m->hp;
+    const int NU = hp->n_expert_used;
+    float * act = mtl_contents(g->act);
+
+    top_k(act + g->a.rlog, hp->n_expert, NU, g->sel, act + g->a.ew);
+    g->tick++;
+    ensure(g, il, g->sel, NU, g->sel_slot, false);
+
+    const glayer * L = &g->L[il];
+    const int ff = hp->n_ff_exp, n = hp->n_embd;
+    mv_entry * ent = mtl_contents(g->ent);
+    for (int k = 0; k < NU; ++k) {
+        const uint64_t base = (uint64_t) g->sel_slot[k] * g->slot_size;
+        ent[k]          = (mv_entry) { base + L->ex[0].slot_off, (uint32_t) g->a.mixed, (uint32_t) (g->a.G + (size_t) k * ff) };
+        ent[NU + k]     = (mv_entry) { base + L->ex[1].slot_off, (uint32_t) g->a.mixed, (uint32_t) (g->a.U + (size_t) k * ff) };
+        ent[2 * NU + k] = (mv_entry) { base + L->ex[2].slot_off, (uint32_t) (g->a.Hh + (size_t) k * ff), (uint32_t) (g->a.dd + (size_t) k * n) };
+    }
+}
+
+// guesses layer il's experts by running its router on the previous layer's FFN input (x), and loads them
+// while the GPU is busy; a wrong guess costs only SSD time
+static void prefetch(gpu_ctx * g, int il, const float * x) {
+    const hparams * hp = &g->m->hp;
+    const int NE = hp->n_expert, n = hp->n_embd, NU = hp->n_expert_used;
+    const float * R = g->m->layers[il].router;
+    float lg[NE], w[16];
+    for (int e = 0; e < NE; ++e) {
+        const float * r = R + (size_t) e * n;
+        float d = 0;
+        for (int i = 0; i < n; ++i) d += r[i] * x[i];
+        lg[e] = d;
+    }
+    int sel[16];
+    top_k(lg, NE, NU, sel, w);
+    ensure(g, il, sel, NU, NULL, true);
+}
+
+// engram rows for this token: hash the last n-grams on the CPU and gather 16 rows of 128 values
+static void ple_rows(gpu_ctx * g, int tok, const int * prev, float * emb) {
+    const model * m = g->m;
+    const hparams * hp = &m->hp;
+    int64_t ctx[MAX_NGRAM];
+    ctx[0] = tok;
+    bool cut = false;
+    for (int s = 1; s < hp->ple_ngram; ++s) {
+        const int t = cut ? -1 : prev[s - 1];
+        cut = cut || t < 0 || t == hp->ple_eos;
+        ctx[s] = cut ? hp->ple_eos : t;
+    }
+    for (int ng = 2; ng <= hp->ple_ngram; ++ng) {
+        uint64_t mixed = (uint64_t) ctx[0] * hp->ple_mult[0];
+        for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * hp->ple_mult[j];
+        for (int q = 0; q < hp->ple_heads_per_ngram; ++q) {
+            const int h = (ng - 2) * hp->ple_heads_per_ngram + q;
+            const uint64_t row = mixed % hp->ple_vocab[h] + hp->ple_offset[h];
+            dequant_row(m->ple_table.type, m->ple_table.data + row * m->ple_table.row_bytes, emb + h * hp->ple_head_dim, hp->ple_head_dim);
+        }
+    }
+}
+
+static int g_prev[MAX_NGRAM] = { -1, -1, -1, -1 };
+
+void gpu_forward(gpu_ctx * g, int tok, float * logits, capture_fn cap, void * cap_ud) {
+    const model * m = g->m;
+    const hparams * hp = &m->hp;
+    const int n = hp->n_embd, hcd = hp->hc * n;
+    float * act = mtl_contents(g->act);
+
+    if (g->pos == 0) for (int i = 0; i < MAX_NGRAM; ++i) g_prev[i] = -1;
+    dequant_row(m->tok_embd.type, m->tok_embd.data + (uint64_t) tok * m->tok_embd.row_bytes, act + g->a.R, n);
+    for (int s = 1; s < hp->hc; ++s) memcpy(act + g->a.R + s * n, act + g->a.R, n * sizeof(float));
+    ple_rows(g, tok, g_prev, act + g->a.ple_emb);
+
+    const uint64_t ev0 = g->ev;
+    mtl_begin();
+    for (int il = 0; il < hp->n_layer; ++il) {
+        const glayer * L = &g->L[il];
+        if (il > 0) {
+            enc_experts(g, il - 1);
+            if (cap) {
+                const uint32_t nn = hcd;
+                const mtl_arg ca[2] = { A(g, g->a.R), { g->snap, (size_t) (il - 1) * hcd * 4 } };
+                mtl_run(g->k_copy, ca, 2, &nn, sizeof(nn), NULL, 0, groups_of(nn, 256), 256);
+            }
+        }
+        if (m->layers[il].ple) enc_ple(g, il);
+        enc_hc_mix(g, &L->hc_attn_norm, &L->hc_attn_di, &L->hc_attn_up);
+        if (m->layers[il].recurrent) enc_gdn(g, il); else enc_attn(g, il);
+        enc_hc_combine(g);
+        enc_hc_mix(g, &L->hc_ffn_norm, &L->hc_ffn_di, &L->hc_ffn_up);
+        mtl_group_begin();
+        mv(g, &L->router, g->a.mixed, g->a.rlog);
+        mv(g, &L->shg, g->a.mixed, g->a.shl);
+        mtl_group_end();
+        mtl_signal_wait(ev0 + 2 * il + 1, ev0 + 2 * il + 2);
+    }
+    enc_experts(g, hp->n_layer - 1);
+    if (cap) {
+        const uint32_t nn = hcd;
+        const mtl_arg ca[2] = { A(g, g->a.R), { g->snap, (size_t) (hp->n_layer - 1) * hcd * 4 } };
+        mtl_run(g->k_copy, ca, 2, &nn, sizeof(nn), NULL, 0, groups_of(nn, 256), 256);
+    }
+    enc_hc_mix(g, &g->hc_head_norm, &g->hc_head_down, &g->hc_head_up);
+    mv(g, &g->output, g->a.mixed, g->a.logits);
+    mtl_commit();
+
+    const double t0 = now_s();
+    double t_cpu = 0;
+    const bool do_prefetch = getenv("Q4M_PREFETCH") != NULL;
+    float x_prev[n];
+    for (int il = 0; il < hp->n_layer; ++il) {
+        mtl_event_wait(ev0 + 2 * il + 1);
+        const double t1 = now_s();
+        route(g, il);
+        if (do_prefetch) memcpy(x_prev, act + g->a.mixed, n * sizeof(float));
+        t_cpu += now_s() - t1;
+        mtl_event_signal(ev0 + 2 * il + 2);
+        if (do_prefetch && il + 1 < hp->n_layer) {
+            const double t2 = now_s();
+            prefetch(g, il + 1, x_prev);
+            t_cpu += now_s() - t2;
+        }
+    }
+    g->st.t_gpu_busy += mtl_end();
+    g->st.t_gpu_wait += now_s() - t0 - t_cpu;
+    g->ev = ev0 + 2 * hp->n_layer;
+
+    memcpy(logits, act + g->a.logits, (size_t) hp->n_vocab * sizeof(float));
+    if (cap) {
+        const float * snap = mtl_contents(g->snap);
+        for (int il = 0; il < hp->n_layer; ++il) cap(cap_ud, "l_last", il, snap + (size_t) il * hcd, hcd);
+        cap(cap_ud, "result_output", -1, logits, hp->n_vocab);
+    }
+
+    for (int i = MAX_NGRAM - 1; i > 0; --i) g_prev[i] = g_prev[i - 1];
+    g_prev[0] = tok;
+    g->pos++;
+    g->st.tokens++;
+}
+
+// =============================================================================================
+// Many tokens at once (prompt reading, and later checking draft tokens). Same weights, cache and state as
+// gpu_forward; activations are [T][...] in their own buffer. Routed experts run grouped by expert, so one
+// load of an expert serves every token that picked it.
+
+typedef struct { uint64_t w_off; uint32_t p0, cnt; } mm_entry;
+
+static bool batch_init(gpu_ctx * g, int T_max) {
+    const hparams * hp = &g->m->hp;
+    const size_t T = (size_t) T_max, n = hp->n_embd, hcd = (size_t) hp->hc * n, P = T * hp->n_expert_used;
+    const size_t ff = hp->n_ff_exp, H = hp->n_head, D = hp->head_dim, Hkv = hp->n_head_kv;
+    if (hp->n_ff_shexp != hp->n_ff_exp) { fprintf(stderr, "gpu: batch path needs equal expert sizes\n"); return false; }
+    g->T_max = T_max;
+    size_t o = 0;
+#define B(f, cnt) do { g->b.f = o; o += ((size_t) (cnt) + 63) / 64 * 64; } while (0)
+    B(R, T * hcd); B(xn, T * hcd); B(lo, T * (hp->hc_lr + hp->hc)); B(hgate, T * hcd); B(mixed, T * n); B(out, T * n);
+    B(qkvz, T * (hp->conv_dim + hp->value_dim)); B(ba, T * 2 * hp->n_v_heads); B(conv, T * hp->conv_dim);
+    B(bg, T * 2 * hp->n_v_heads); B(o, T * hp->value_dim); B(qg, T * 2 * H * D); B(kx, T * Hkv * D); B(vx, T * Hkv * D);
+    B(qr, T * H * D); B(ao, T * H * D); B(rlog, T * hp->n_expert); B(shl, T);
+    B(G, (P + T) * ff); B(U, (P + T) * ff); B(Hh, (P + T) * ff); B(dd, (P + T) * n); B(ew, P);
+    B(ple_emb, T * hp->ple_n_heads * hp->ple_head_dim); B(pkey, T * hcd); B(pval, T * n); B(pq, T * hcd); B(pgate, T * hp->hc);
+    B(logits, hp->n_vocab);
+#undef B
+    g->bact = mtl_alloc(o * 4);
+    g->bi.pair = 0; g->bi.ids = P * 4; g->bi.iota = 2 * P * 4; g->bi.ent = (3 * P * 4 + 255) / 256 * 256;
+    g->bint = mtl_alloc(g->bi.ent + 3 * hp->n_expert * sizeof(mm_entry));
+    if (!g->bact || !g->bint) return false;
+    uint32_t * iota = (uint32_t *) ((uint8_t *) mtl_contents(g->bint) + g->bi.iota);
+    for (size_t i = 0; i < P; ++i) iota[i] = (uint32_t) i;
+
+    g->bk_norm = mtl_kernel("rmsnorm_b");
+    g->bk_hc_act = mtl_kernel("hc_act_b");
+    g->bk_hc_collapse = mtl_kernel("hc_collapse_b");
+    g->bk_hc_combine = mtl_kernel("hc_combine_b");
+    g->bk_gdn_conv = mtl_kernel("gdn_conv_b");
+    g->bk_gdn_step = mtl_kernel("gdn_step_b");
+    g->bk_mul_sigmoid = mtl_kernel("mul_sigmoid_b");
+    g->bk_attn_prep = mtl_kernel("attn_prep_b");
+    g->bk_attn = mtl_kernel("attn_b");
+    g->bk_moe = mtl_kernel("moe_combine_b");
+    g->bk_ple_gate = mtl_kernel("ple_gate_b");
+    g->bk_ple_apply = mtl_kernel("ple_apply_b");
+    return g->bk_norm >= 0 && g->bk_attn >= 0 && g->bk_ple_apply >= 0 && g->bk_moe >= 0;
+}
+
+static inline mtl_arg BA(gpu_ctx * g, size_t off) { return (mtl_arg) { g->bact, off * 4 }; }
+
+// Y[t] = W X[t]: rows of X are xs floats apart, rows of Y ys floats apart
+static void mm(gpu_ctx * g, const gw * w, size_t x, uint32_t xs, size_t y, uint32_t ys, uint32_t T) {
+    mtl_matmul(w->type, w->b, w->off, w->rb, w->ne0, w->ne1, g->bact, x * 4, xs, g->bact, y * 4, ys, T);
+}
+
+typedef struct { uint32_t n, groups, x_stride, y_stride, w_stride, has_w, l2, xt, yt; float eps; } bnorm_params;
+typedef struct { uint32_t n, hc, n_lo, lo_stride, T; } bhc_params;
+
+static void bnorm(gpu_ctx * g, mtl_arg x, mtl_arg w, mtl_arg y, uint32_t n, uint32_t groups, uint32_t xs, uint32_t ys,
+                  uint32_t ws, bool has_w, bool l2, uint32_t xt, uint32_t yt, uint32_t T) {
+    const bnorm_params p = { n, groups, xs, ys, ws, has_w, l2, xt, yt, g->m->hp.eps };
+    const mtl_arg args[3] = { x, w, y };
+    mtl_run2(g->bk_norm, args, 3, &p, sizeof(p), groups, T, n >= 256 ? 256 : 128);
+}
+
+// hc mixer for T tokens starting at token t0: R -> mixed
+static void b_hc_mix(gpu_ctx * g, const gw * wn, const gw * wdi, const gw * wup, uint32_t t0, uint32_t T) {
+    const hparams * hp = &g->m->hp;
+    const uint32_t n = hp->n_embd, hcd = hp->hc * n, LO = hp->hc_lr + hp->hc;
+    bnorm(g, BA(g, g->b.R + (size_t) t0 * hcd), W(wn), BA(g, g->b.xn), n, hp->hc, n, n, n, true, false, hcd, hcd, T);
+    mm(g, wdi, g->b.xn, hcd, g->b.lo, LO, T);
+    const bhc_params p = { n, hp->hc, hp->hc_lr, LO, T };
+    const mtl_arg a1[1] = { BA(g, g->b.lo) };
+    mtl_run2(g->bk_hc_act, a1, 1, &p, sizeof(p), groups_of(LO, 64), T, 64);
+    mm(g, wup, g->b.lo, LO, g->b.hgate, hcd, T);
+    const mtl_arg a2[3] = { BA(g, g->b.xn), BA(g, g->b.hgate), BA(g, g->b.mixed) };
+    mtl_run(g->bk_hc_collapse, a2, 3, &p, sizeof(p), NULL, 0, groups_of(n * T, 256), 256);
+}
+
+static void b_hc_combine(gpu_ctx * g, uint32_t T) {
+    const hparams * hp = &g->m->hp;
+    const uint32_t LO = hp->hc_lr + hp->hc;
+    const bhc_params p = { hp->n_embd, hp->hc, hp->hc_lr, LO, T };
+    const mtl_arg a[3] = { BA(g, g->b.R), BA(g, g->b.out), BA(g, g->b.lo) };
+    mtl_run(g->bk_hc_combine, a, 3, &p, sizeof(p), NULL, 0, groups_of(hp->n_embd * hp->hc * T, 256), 256);
+}
+
+static void b_gdn(gpu_ctx * g, int il, uint32_t T) {
+    const hparams * hp = &g->m->hp;
+    const glayer * L = &g->L[il];
+    const uint32_t S = hp->d_state, C = hp->conv_dim, n = hp->n_embd, Hv = hp->n_v_heads, vd = hp->value_dim;
+    const uint32_t QZ = L->qkv_gate.ne1;
+    mtl_group_begin();
+    mm(g, &L->qkv_gate, g->b.mixed, n, g->b.qkvz, QZ, T);
+    mm(g, &L->beta_alpha, g->b.mixed, n, g->b.ba, 2 * Hv, T);
+    mtl_group_end();
+
+    struct { uint32_t C, K, Hv, T, qkv_stride, ba_stride; } cp = { C, hp->d_conv, Hv, T, QZ, 2 * Hv };
+    const mtl_arg ca[8] = {
+        BA(g, g->b.qkvz), { g->gdn_conv, (size_t) il * (hp->d_conv - 1) * C * 4 }, W(&L->conv1d), BA(g, g->b.conv),
+        BA(g, g->b.ba), W(&L->dt), W(&L->ssm_a), BA(g, g->b.bg),
+    };
+    mtl_run(g->bk_gdn_conv, ca, 8, &cp, sizeof(cp), NULL, 0, groups_of(C, 256), 256);
+    bnorm(g, BA(g, g->b.conv), BA(g, g->b.conv), BA(g, g->b.conv), S, 2 * hp->n_k_heads, S, S, 0, false, true, C, C, T);
+
+    struct { uint32_t S, Hk, Hv, T, C, key_dim, o_stride; float scale; } sp =
+        { S, hp->n_k_heads, Hv, T, C, hp->key_dim, vd, 1.0f / sqrtf((float) S) };
+    const mtl_arg sa[4] = { BA(g, g->b.conv), BA(g, g->b.bg), { g->gdn_state, (size_t) il * Hv * S * S * 4 }, BA(g, g->b.o) };
+    mtl_run(g->bk_gdn_step, sa, 4, &sp, sizeof(sp), NULL, 0, Hv, S);
+
+    bnorm(g, BA(g, g->b.o), W(&L->ssm_norm), BA(g, g->b.o), S, Hv, S, S, 0, true, false, vd, vd, T);
+    struct { uint32_t n, T, y_stride, z_stride; } mp = { vd, T, vd, QZ };
+    const mtl_arg ma[2] = { BA(g, g->b.o), BA(g, g->b.qkvz + C) };
+    mtl_run2(g->bk_mul_sigmoid, ma, 2, &mp, sizeof(mp), groups_of(vd, 256), T, 256);
+    mm(g, &L->ssm_out, g->b.o, vd, g->b.out, n, T);
+}
+
+static void b_attn(gpu_ctx * g, int il, uint32_t T) {
+    const hparams * hp = &g->m->hp;
+    const glayer * L = &g->L[il];
+    const uint32_t n = hp->n_embd, H = hp->n_head, D = hp->head_dim, Hkv = hp->n_head_kv;
+    mtl_group_begin();
+    mm(g, &L->wq, g->b.mixed, n, g->b.qg, 2 * H * D, T);
+    mm(g, &L->wk, g->b.mixed, n, g->b.kx, Hkv * D, T);
+    mm(g, &L->wv, g->b.mixed, n, g->b.vx, Hkv * D, T);
+    mtl_group_end();
+    const size_t cache_off = (size_t) L->ia * g->n_ctx * Hkv * D * 4;
+    const battn_params p = { D, H, Hkv, hp->rope_dim, g->pos, T, g->n_ctx, hp->rope_base, hp->eps, 1.0f / sqrtf((float) D) };
+    const mtl_arg pa[8] = {
+        BA(g, g->b.qg), BA(g, g->b.kx), BA(g, g->b.vx), W(&L->q_norm), W(&L->k_norm), BA(g, g->b.qr),
+        { g->kv_k, cache_off }, { g->kv_v, cache_off },
+    };
+    mtl_run2(g->bk_attn_prep, pa, 8, &p, sizeof(p), H + Hkv, T, 256);
+    const mtl_arg da[5] = { BA(g, g->b.qr), BA(g, g->b.qg), { g->kv_k, cache_off }, { g->kv_v, cache_off }, BA(g, g->b.ao) };
+    mtl_run2(g->bk_attn, da, 5, &p, sizeof(p), H, T, 256);
+    mm(g, &L->wo, g->b.ao, H * D, g->b.out, n, T);
+}
+
+static void b_ple(gpu_ctx * g, int il, uint32_t T) {
+    const hparams * hp = &g->m->hp;
+    const glayer * L = &g->L[il];
+    const uint32_t n = hp->n_embd, hcd = hp->hc * n, PD = hp->ple_n_heads * hp->ple_head_dim;
+    mtl_group_begin();
+    mm(g, &L->ple_key, g->b.ple_emb, PD, g->b.pkey, hcd, T);
+    mm(g, &L->ple_value, g->b.ple_emb, PD, g->b.pval, n, T);
+    bnorm(g, BA(g, g->b.R), W(&L->ple_nq), BA(g, g->b.pq), n, hp->hc, n, n, n, true, false, hcd, hcd, T);
+    mtl_group_end();
+    bnorm(g, BA(g, g->b.pkey), W(&L->ple_nk), BA(g, g->b.pkey), n, hp->hc, n, n, n, true, false, hcd, hcd, T);
+    const bhc_params hp_ = { n, hp->hc, 0, 0, T };
+    const mtl_arg ga[3] = { BA(g, g->b.pkey), BA(g, g->b.pq), BA(g, g->b.pgate) };
+    mtl_run2(g->bk_ple_gate, ga, 3, &hp_, sizeof(hp_), hp->hc, T, 256);
+    struct { uint32_t n, hc, K, NG, T; float eps; } pp = { n, hp->hc, hp->ple_kernel, hp->ple_ngram, T, hp->eps };
+    const mtl_arg aa[6] = {
+        BA(g, g->b.pval), BA(g, g->b.pgate), W(&L->ple_nc), W(&L->ple_conv), { g->ple_hist, 0 }, BA(g, g->b.R),
+    };
+    mtl_run(g->bk_ple_apply, aa, 6, &pp, sizeof(pp), NULL, 0, hp->hc, 256);
+}
+
+// routing for T tokens: top-k per token, pairs grouped by expert, experts made resident, entries written.
+// returns the number of experts used and the largest group
+static int b_route(gpu_ctx * g, int il, uint32_t T, uint32_t * max_cnt) {
+    const hparams * hp = &g->m->hp;
+    const int NE = hp->n_expert, NU = hp->n_expert_used;
+    float * act = mtl_contents(g->bact);
+    uint8_t * ib = mtl_contents(g->bint);
+    uint32_t * pair = (uint32_t *) (ib + g->bi.pair), * ids = (uint32_t *) (ib + g->bi.ids);
+    mm_entry * ent = (mm_entry *) (ib + g->bi.ent);
+
+    int * sel = malloc((size_t) T * NU * sizeof(int));
+    int cnt[NE], start[NE], fill[NE];
+    memset(cnt, 0, sizeof(cnt));
+    for (uint32_t t = 0; t < T; ++t) {
+        top_k(act + g->b.rlog + (size_t) t * NE, NE, NU, sel + t * NU, act + g->b.ew + (size_t) t * NU);
+        for (int k = 0; k < NU; ++k) cnt[sel[t * NU + k]]++;
+    }
+    int used[NE], n_used = 0, p = 0;
+    *max_cnt = 0;
+    for (int e = 0; e < NE; ++e) {
+        start[e] = p; fill[e] = 0; p += cnt[e];
+        if (cnt[e]) { used[n_used++] = e; if ((uint32_t) cnt[e] > *max_cnt) *max_cnt = cnt[e]; }
+    }
+    for (uint32_t t = 0; t < T; ++t) {
+        for (int k = 0; k < NU; ++k) {
+            const int e = sel[t * NU + k], q = start[e] + fill[e]++;
+            pair[t * NU + k] = q;
+            ids[q] = t;
+        }
+    }
+    free(sel);
+
+    int slot[NE];
+    g->tick++;
+    ensure(g, il, used, n_used, slot, false);
+    const glayer * L = &g->L[il];
+    for (int i = 0; i < n_used; ++i) {
+        const int e = used[i];
+        const uint64_t base = (uint64_t) slot[i] * g->slot_size;
+        for (int part = 0; part < 3; ++part) {
+            ent[part * NE + i] = (mm_entry) { base + L->ex[part].slot_off, (uint32_t) start[e], (uint32_t) cnt[e] };
+        }
+    }
+    return n_used;
+}
+
+// encodes the experts of layer il for T tokens; the entries are written by b_route while the GPU waits
+static void b_experts(gpu_ctx * g, int il, uint32_t T, int n_used, uint32_t max_cnt) {
+    const hparams * hp = &g->m->hp;
+    const glayer * L = &g->L[il];
+    const uint32_t NE = hp->n_expert, NU = hp->n_expert_used, ff = hp->n_ff_exp, n = hp->n_embd, P = T * NU;
+    const exp_part * eg = &L->ex[0], * eu = &L->ex[1], * ed = &L->ex[2];
+    const size_t es = sizeof(mm_entry);
+
+    mtl_group_begin();
+    mtl_matmul_id(eg->type, g->slots, eg->rb, eg->ne0, eg->ne1, g->bint, g->bi.ent, n_used, max_cnt, g->bint, g->bi.ids,
+                  g->bact, g->b.mixed * 4, n, g->bact, g->b.G * 4, ff);
+    mtl_matmul_id(eu->type, g->slots, eu->rb, eu->ne0, eu->ne1, g->bint, g->bi.ent + NE * es, n_used, max_cnt, g->bint, g->bi.ids,
+                  g->bact, g->b.mixed * 4, n, g->bact, g->b.U * 4, ff);
+    mm(g, &L->gate_sh, g->b.mixed, n, g->b.G + (size_t) P * ff, ff, T);
+    mm(g, &L->up_sh, g->b.mixed, n, g->b.U + (size_t) P * ff, ff, T);
+    mtl_group_end();
+
+    const uint32_t nn = (P + T) * ff;
+    const mtl_arg sa[3] = { BA(g, g->b.G), BA(g, g->b.U), BA(g, g->b.Hh) };
+    mtl_run(g->k_swiglu, sa, 3, &nn, sizeof(nn), NULL, 0, groups_of(nn, 256), 256);
+
+    mtl_group_begin();
+    mtl_matmul_id(ed->type, g->slots, ed->rb, ed->ne0, ed->ne1, g->bint, g->bi.ent + 2 * NE * es, n_used, max_cnt, g->bint, g->bi.iota,
+                  g->bact, g->b.Hh * 4, ff, g->bact, g->b.dd * 4, n);
+    mm(g, &L->down_sh, g->b.Hh + (size_t) P * ff, ff, g->b.dd + (size_t) P * n, n, T);
+    mtl_group_end();
+
+    struct { uint32_t n, n_used, T; } mp = { n, NU, T };
+    const mtl_arg ma[6] = { BA(g, g->b.dd), BA(g, g->b.dd + (size_t) P * n), BA(g, g->b.ew), { g->bint, g->bi.pair },
+                            BA(g, g->b.shl), BA(g, g->b.out) };
+    mtl_run(g->bk_moe, ma, 6, &mp, sizeof(mp), NULL, 0, groups_of(n * T, 256), 256);
+    b_hc_combine(g, T);
+}
+
+// T <= T_max tokens; logits of the last token
+static void forward_chunk(gpu_ctx * g, const int * toks, uint32_t T, float * logits) {
+    const model * m = g->m;
+    const hparams * hp = &m->hp;
+    const int n = hp->n_embd, hcd = hp->hc * n, NE = hp->n_expert;
+    float * act = mtl_contents(g->bact);
+
+    if (g->pos == 0) for (int i = 0; i < MAX_NGRAM; ++i) g_prev[i] = -1;
+    for (uint32_t t = 0; t < T; ++t) {
+        float * R = act + g->b.R + (size_t) t * hcd;
+        dequant_row(m->tok_embd.type, m->tok_embd.data + (uint64_t) toks[t] * m->tok_embd.row_bytes, R, n);
+        for (int s = 1; s < hp->hc; ++s) memcpy(R + s * n, R, n * sizeof(float));
+        ple_rows(g, toks[t], g_prev, act + g->b.ple_emb + (size_t) t * hp->ple_n_heads * hp->ple_head_dim);
+        for (int i = MAX_NGRAM - 1; i > 0; --i) g_prev[i] = g_prev[i - 1];
+        g_prev[0] = toks[t];
+    }
+
+    // the experts of a layer are encoded after the CPU has routed it, so the command buffer is built
+    // layer by layer: each segment ends at a router and the GPU waits for the CPU's go
+    const uint64_t ev0 = g->ev;
+    int n_used = 0;
+    uint32_t max_cnt = 0;
+    const double t0 = now_s();
+    double t_cpu = 0;
+    for (int il = 0; il <= hp->n_layer; ++il) {
+        mtl_begin();
+        if (il > 0) b_experts(g, il - 1, T, n_used, max_cnt);
+        if (il == hp->n_layer) {
+            b_hc_mix(g, &g->hc_head_norm, &g->hc_head_down, &g->hc_head_up, T - 1, 1);
+            mm(g, &g->output, g->b.mixed, n, g->b.logits, hp->n_vocab, 1);
+            g->st.t_gpu_busy += mtl_end();
+            break;
+        }
+        const glayer * L = &g->L[il];
+        if (m->layers[il].ple) b_ple(g, il, T);
+        b_hc_mix(g, &L->hc_attn_norm, &L->hc_attn_di, &L->hc_attn_up, 0, T);
+        if (m->layers[il].recurrent) b_gdn(g, il, T); else b_attn(g, il, T);
+        b_hc_combine(g, T);
+        b_hc_mix(g, &L->hc_ffn_norm, &L->hc_ffn_di, &L->hc_ffn_up, 0, T);
+        mtl_group_begin();
+        mm(g, &L->router, g->b.mixed, n, g->b.rlog, NE, T);
+        mm(g, &L->shg, g->b.mixed, n, g->b.shl, 1, T);
+        mtl_group_end();
+        g->st.t_gpu_busy += mtl_end();
+        const double t1 = now_s();
+        n_used = b_route(g, il, T, &max_cnt);
+        t_cpu += now_s() - t1;
+    }
+    g->st.t_gpu_wait += now_s() - t0 - t_cpu;
+    (void) ev0;
+    memcpy(logits, act + g->b.logits, (size_t) hp->n_vocab * sizeof(float));
+    g->pos += T;
+    g->st.tokens += T;
+}
+
+void gpu_forward_batch(gpu_ctx * g, const int * toks, int n_tok, float * logits) {
+    for (int i = 0; i < n_tok; i += g->T_max) {
+        const int T = n_tok - i < g->T_max ? n_tok - i : g->T_max;
+        forward_chunk(g, toks + i, (uint32_t) T, logits);
+    }
+}
+
+void gpu_reset(gpu_ctx * g) {
+    memset(mtl_contents(g->gdn_conv), 0, mtl_size(g->gdn_conv));
+    memset(mtl_contents(g->gdn_state), 0, mtl_size(g->gdn_state));
+    memset(mtl_contents(g->ple_hist), 0, mtl_size(g->ple_hist));
+    g->pos = 0;
+}
+
+int gpu_pos(const gpu_ctx * g) { return g->pos; }
+// q4m: a Qwen 4 (qwen4exp) inference engine for one Mac.
+//   q4m info <shard-1.gguf>   device check, model metadata, memory plan
+//   q4m kv   <shard-1.gguf>   every metadata key
+//   q4m ref  <shard-1.gguf> <dir>   run dir/tokens.txt and compare intermediates with dir/*.bin from ref_dump
+//   q4m gen  <shard-1.gguf> <n> <token ids...>   greedy generation from token ids
+//   q4m gpucheck <shard-1.gguf> <dir>   GPU forward vs the CPU reference on dir/tokens.txt
+//   q4m gpugen <shard-1.gguf> <n> <token ids...>   greedy generation on the GPU
+//   q4m mvtest <shard-1.gguf>   GPU matrix-vector kernels: accuracy against the CPU reference, and bandwidth
+
+#include "gguf.h"
+#include "metal.h"
+#include "model.h"
+#include "quant.h"
+#include "gpu.h"
+
+#include <math.h>
+#include <time.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { CAT_EXPERTS, CAT_SHEXP, CAT_ATTN, CAT_LINEAR, CAT_HC, CAT_ENGRAM, CAT_PLE, CAT_EMBD, CAT_MTP, CAT_OTHER, CAT_COUNT };
+
+static const char * CAT_NAMES[CAT_COUNT] = {
+    "routed experts", "shared expert + router", "full attention + indexer", "linear attention (GDN)",
+    "hyper-connections", "engram table", "engram gate/conv", "embeddings + output", "MTP block", "other",
+};
+
+static int categorize(const char * n, int n_layer) {
+    int il = -1;
+    if (sscanf(n, "blk.%d.", &il) == 1 && il >= n_layer) return CAT_MTP;
+    if (strstr(n, "per_layer_token_embd")) return CAT_ENGRAM;
+    if (strstr(n, "_exps")) return CAT_EXPERTS;
+    if (strstr(n, "shexp") || strstr(n, "ffn_gate_inp")) return CAT_SHEXP;
+    if (strstr(n, ".ple_")) return CAT_PLE;
+    if (strstr(n, "hc_")) return CAT_HC;
+    if (strstr(n, "ssm_") || strstr(n, "attn_qkv")) return CAT_LINEAR;
+    if (strstr(n, "attn_") || strstr(n, "indexer")) return CAT_ATTN;
+    if (strstr(n, "token_embd") || strncmp(n, "output", 6) == 0) return CAT_EMBD;
+    return CAT_OTHER;
+}
+
+static void gb(double bytes, char * out) {
+    sprintf(out, "%7.2f GB", bytes / 1e9);
+}
+
+static int cmd_kv(const gguf_model * m) {
+    for (uint64_t i = 0; i < m->n_kv; ++i) {
+        if (m->kv[i].name_len >= 10 && memcmp(m->kv[i].name, "tokenizer.", 10) == 0 && m->kv[i].type == GV_ARR) {
+            printf("%-52.*s [%llu entries]\n", (int) m->kv[i].name_len, m->kv[i].name, (unsigned long long) m->kv[i].arr_n);
+            continue;
+        }
+        gguf_print_kv(&m->kv[i]);
+    }
+    return 0;
+}
+
+static int cmd_info(const gguf_model * m) {
+    mtl_info mi;
+    if (!mtl_init(&mi)) return 1;
+    printf("GPU: %s, unified=%d, simdgroup-matrix=%d, GPU working-set limit %.2f GB, selftest %s\n\n",
+           mi.name, mi.unified_memory, mi.has_simdgroup_mm, mi.max_working_set / 1e9, mtl_selftest() ? "ok" : "FAILED");
+
+    char arch[64] = "?";
+    gguf_get_str(m, "general.architecture", arch, sizeof(arch));
+    printf("architecture: %s, %d shard(s), %llu tensors\n", arch, m->n_shards, (unsigned long long) m->n_tensors);
+
+    // the architecture keys, which define the forward pass
+    size_t al = strlen(arch);
+    for (uint64_t i = 0; i < m->n_kv; ++i) {
+        if (m->kv[i].name_len > al && memcmp(m->kv[i].name, arch, al) == 0) gguf_print_kv(&m->kv[i]);
+    }
+
+    char key[128];
+    uint32_t n_layer = 0;
+    snprintf(key, sizeof(key), "%s.block_count", arch);
+    gguf_get_u32(m, key, &n_layer);
+    uint32_t n_nextn = 0;
+    snprintf(key, sizeof(key), "%s.nextn_predict_layers", arch);
+    gguf_get_u32(m, key, &n_nextn);
+    int n_trunk = (int) n_layer - (int) n_nextn;
+
+    double cat_bytes[CAT_COUNT] = {0};
+    uint64_t type_bytes[GT_COUNT] = {0};
+    for (uint64_t i = 0; i < m->n_tensors; ++i) {
+        const gguf_tensor * t = &m->tensors[i];
+        cat_bytes[categorize(t->name, n_trunk)] += (double) t->nbytes;
+        if (t->type < GT_COUNT) type_bytes[t->type] += t->nbytes;
+    }
+
+    printf("\nmemory by part (trunk has %d layers, %u MTP):\n", n_trunk, n_nextn);
+    double total = 0;
+    char s[32];
+    for (int c = 0; c < CAT_COUNT; ++c) {
+        if (cat_bytes[c] == 0) continue;
+        gb(cat_bytes[c], s);
+        printf("  %-28s %s\n", CAT_NAMES[c], s);
+        total += cat_bytes[c];
+    }
+    gb(total, s);
+    printf("  %-28s %s\n", "total", s);
+
+    printf("\nmemory by quant type:\n");
+    for (int t = 0; t < GT_COUNT; ++t) {
+        if (!type_bytes[t]) continue;
+        gb((double) type_bytes[t], s);
+        printf("  %-10s %s\n", gtype_name(t), s);
+    }
+
+    // one example tensor per kind in block 0 and the first full-attention block
+    printf("\ntensors of blk.0 and blk.3:\n");
+    for (uint64_t i = 0; i < m->n_tensors; ++i) {
+        const gguf_tensor * t = &m->tensors[i];
+        if (strncmp(t->name, "blk.0.", 6) && strncmp(t->name, "blk.3.", 6) && strncmp(t->name, "blk.", 4) == 0) continue;
+        printf("  %-40s %-8s [%lld, %lld, %lld, %lld] %.1f MB\n", t->name, gtype_name(t->type),
+               (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], t->nbytes / 1e6);
+    }
+    return 0;
+}
+
+// ---- capture of intermediate vectors, keyed by name-layer, rows appended per token
+
+typedef struct { char key[96]; float * data; size_t n, cap; } cap_entry;
+typedef struct { cap_entry * e; int n, cap; } cap_list;
+
+static void cap_push(void * ud, const char * name, int il, const float * x, int n) {
+    cap_list * cl = ud;
+    char key[96];
+    if (il >= 0) snprintf(key, sizeof(key), "%s-%d", name, il);
+    else snprintf(key, sizeof(key), "%s", name);
+    cap_entry * e = NULL;
+    for (int i = 0; i < cl->n; ++i) if (strcmp(cl->e[i].key, key) == 0) { e = &cl->e[i]; break; }
+    if (!e) {
+        if (cl->n == cl->cap) { cl->cap = cl->cap ? cl->cap * 2 : 256; cl->e = realloc(cl->e, cl->cap * sizeof(cap_entry)); }
+        e = &cl->e[cl->n++];
+        memset(e, 0, sizeof(*e));
+        snprintf(e->key, sizeof(e->key), "%s", key);
+    }
+    if (e->n + n > e->cap) { e->cap = (e->n + n) * 2; e->data = realloc(e->data, e->cap * sizeof(float)); }
+    memcpy(e->data + e->n, x, n * sizeof(float));
+    e->n += n;
+}
+
+static float * read_ref(const char * dir, const char * key, size_t * n) {
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/%s.bin", dir, key);
+    FILE * f = fopen(path, "rb");
+    if (!f) return NULL;
+    int32_t ne[4];
+    if (fread(ne, sizeof(ne), 1, f) != 1) { fclose(f); return NULL; }
+    *n = (size_t) ne[0] * ne[1] * ne[2] * ne[3];
+    float * d = malloc(*n * sizeof(float));
+    if (fread(d, sizeof(float), *n, f) != *n) { free(d); fclose(f); return NULL; }
+    fclose(f);
+    return d;
+}
+
+static int cmd_ref(const char * path, const char * dir) {
+    model m;
+    if (!model_load(&m, path)) return 1;
+
+    char tp[1200];
+    snprintf(tp, sizeof(tp), "%s/tokens.txt", dir);
+    FILE * f = fopen(tp, "r");
+    if (!f) { fprintf(stderr, "cannot open %s\n", tp); return 1; }
+    int toks[4096], n_tok = 0;
+    while (n_tok < 4096 && fscanf(f, "%d", &toks[n_tok]) == 1) n_tok++;
+    fclose(f);
+
+    seq_state st;
+    seq_init(&st, &m, 256);
+    cap_list cl = {0};
+    float * logits = malloc((size_t) m.hp.n_vocab * sizeof(float));
+    for (int i = 0; i < n_tok; ++i) {
+        const clock_t t0 = clock();
+        forward(&m, &st, toks[i], logits, cap_push, &cl);
+        char txt[64];
+        model_token_text(&m, toks[i], txt, sizeof(txt));
+        fprintf(stderr, "token %d '%s' done (%.1fs cpu)\n", toks[i], txt, (double) (clock() - t0) / CLOCKS_PER_SEC);
+    }
+
+    // Q4M_DUMP=<dir>: also write our vectors in the ref_dump format, as [n/T, T]
+    const char * dump = getenv("Q4M_DUMP");
+    for (int i = 0; dump && i < cl.n; ++i) {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/%s.bin", dump, cl.e[i].key);
+        FILE * o = fopen(p, "wb");
+        if (!o) continue;
+        int32_t ne[4] = { (int32_t) (cl.e[i].n / n_tok), n_tok, 1, 1 };
+        fwrite(ne, sizeof(ne), 1, o);
+        fwrite(cl.e[i].data, sizeof(float), cl.e[i].n, o);
+        fclose(o);
+    }
+
+    printf("%-28s %10s %12s  %s\n", "tensor", "rel.err", "max|diff|", "(vs llama.cpp)");
+    int worst_bad = 0;
+    for (int i = 0; i < cl.n; ++i) {
+        size_t rn;
+        float * ref = read_ref(dir, cl.e[i].key, &rn);
+        if (!ref) continue;
+        if (rn != cl.e[i].n) {
+            printf("%-28s size mismatch: ours %zu, ref %zu\n", cl.e[i].key, cl.e[i].n, rn);
+            free(ref);
+            continue;
+        }
+        double num = 0, den = 0, mx = 0;
+        for (size_t j = 0; j < rn; ++j) {
+            const double d = (double) cl.e[i].data[j] - ref[j];
+            num += d * d;
+            den += (double) ref[j] * ref[j];
+            if (fabs(d) > mx) mx = fabs(d);
+        }
+        const double rel = sqrt(num / (den > 0 ? den : 1));
+        printf("%-28s %10.2e %12.4g %s\n", cl.e[i].key, rel, mx, rel > 0.05 ? "  <-- off" : "");
+        if (rel > 0.05) worst_bad++;
+        free(ref);
+    }
+
+    int best = 0;
+    for (int i = 1; i < m.hp.n_vocab; ++i) if (logits[i] > logits[best]) best = i;
+    char txt[64];
+    model_token_text(&m, best, txt, sizeof(txt));
+    printf("\nnext token: %d '%s' (logit %.4f); %d tensor(s) off by more than 5%%\n", best, txt, logits[best], worst_bad);
+
+    free(logits);
+    seq_free(&st);
+    model_free(&m);
+    return 0;
+}
+
+static int cmd_gen(const char * path, int n_gen, int n_tok, char ** ids) {
+    model m;
+    if (!model_load(&m, path)) return 1;
+    seq_state st;
+    seq_init(&st, &m, 4096);
+    float * logits = malloc((size_t) m.hp.n_vocab * sizeof(float));
+    char txt[256];
+    int tok = 0;
+    for (int i = 0; i < n_tok; ++i) {
+        tok = atoi(ids[i]);
+        forward(&m, &st, tok, logits, NULL, NULL);
+        model_token_text(&m, tok, txt, sizeof(txt));
+        printf("%s", txt);
+        fflush(stdout);
+    }
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < n_gen; ++i) {
+        int best = 0;
+        for (int j = 1; j < m.hp.n_vocab; ++j) if (logits[j] > logits[best]) best = j;
+        if (best == m.hp.eos_token) break;
+        model_token_text(&m, best, txt, sizeof(txt));
+        printf("%s", txt);
+        fflush(stdout);
+        forward(&m, &st, best, logits, NULL, NULL);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    const double sec = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+    printf("\n\n%d tokens in %.1f s (%.2f tok/s)\n", n_gen, sec, n_gen / sec);
+    free(logits);
+    seq_free(&st);
+    model_free(&m);
+    return 0;
+}
+
+// For each weight type in the file: one real tensor through the GPU kernel, checked against the CPU dequantizer.
+static int cmd_mvtest(const char * path) {
+    gguf_model g;
+    if (!gguf_open(&g, path)) return 1;
+    mtl_info mi;
+    if (!mtl_init(&mi)) return 1;
+
+    int fails = 0;
+    for (uint32_t t = 0; t < GT_COUNT; ++t) {
+        // the largest tensor of this type (excluding the engram table, which is only gathered)
+        const gguf_tensor * best = NULL;
+        for (uint64_t i = 0; i < g.n_tensors; ++i) {
+            const gguf_tensor * c = &g.tensors[i];
+            if (c->type != t || c->ne[0] % 32 || c->n_dims < 2 || strstr(c->name, "per_layer_token_embd")) continue;
+            if (!best || c->nbytes > best->nbytes) best = c;
+        }
+        if (!best) continue;
+        if (!mtl_has_matvec(t)) { printf("%-8s no GPU kernel\n", gtype_name(t)); fails++; continue; }
+
+        const uint32_t ne0 = (uint32_t) best->ne[0];
+        const uint32_t rows = (uint32_t) (best->ne[1] * best->ne[2]);
+        const uint64_t rb = gtype_row_bytes(t, ne0);
+
+        mtl_buf * W = mtl_alloc(best->nbytes);
+        mtl_buf * x = mtl_alloc(ne0 * sizeof(float));
+        mtl_buf * y = mtl_alloc((size_t) rows * sizeof(float));
+        memcpy(mtl_contents(W), best->data, best->nbytes);
+        float * xv = mtl_contents(x);
+        uint32_t seed = 12345;
+        for (uint32_t i = 0; i < ne0; ++i) { seed = seed * 1664525u + 1013904223u; xv[i] = ((seed >> 8) / 16777216.0f - 0.5f); }
+
+        mtl_begin();
+        mtl_matvec(t, W, 0, rb, ne0, rows, x, 0, y, 0);
+        mtl_end();
+
+        // CPU reference on up to 2048 rows spread over the tensor
+        const float * yv = mtl_contents(y);
+        float row[16384];
+        double num = 0, den = 0;
+        const uint32_t step = rows > 2048 ? rows / 2048 : 1;
+        for (uint32_t r = 0; r < rows; r += step) {
+            dequant_row(t, best->data + (uint64_t) r * rb, row, ne0);
+            double ref = 0;
+            for (uint32_t i = 0; i < ne0; ++i) ref += (double) row[i] * xv[i];
+            num += (yv[r] - ref) * (yv[r] - ref);
+            den += ref * ref;
+        }
+        const double rel = sqrt(num / (den > 0 ? den : 1));
+
+        // bandwidth: 20 back-to-back runs
+        const int reps = 20;
+        mtl_begin();
+        for (int i = 0; i < reps; ++i) mtl_matvec(t, W, 0, rb, ne0, rows, x, 0, y, 0);
+        const double sec = mtl_end() / reps;
+        const double gbs = best->nbytes / sec / 1e9;
+
+        printf("%-8s %-34s %8.1f MB  rel.err %.1e %s  %7.1f us  %6.1f GB/s\n", gtype_name(t), best->name,
+               best->nbytes / 1e6, rel, rel < 1e-4 ? "ok  " : "FAIL", sec * 1e6, gbs);
+        fails += rel >= 1e-4;
+        mtl_free(W); mtl_free(x); mtl_free(y);
+    }
+    gguf_close(&g);
+    printf(fails ? "\n%d kernel(s) failed\n" : "\nall kernels match the CPU reference\n", fails);
+    return fails ? 1 : 0;
+}
+
+static double cache_gb_env(void) {
+    const char * e = getenv("Q4M_CACHE_GB");
+    return e ? atof(e) : 7.0;
+}
+
+static int read_tokens(const char * dir, int * toks, int cap) {
+    char tp[1200];
+    snprintf(tp, sizeof(tp), "%s/tokens.txt", dir);
+    FILE * f = fopen(tp, "r");
+    if (!f) return -1;
+    int n = 0;
+    while (n < cap && fscanf(f, "%d", &toks[n]) == 1) n++;
+    fclose(f);
+    return n;
+}
+
+static int cmd_gpucheck(const char * path, const char * dir) {
+    model m;
+    if (!model_load(&m, path)) return 1;
+    int toks[512];
+    const int n_tok = read_tokens(dir, toks, 512);
+    if (n_tok <= 0) { fprintf(stderr, "no tokens in %s\n", dir); return 1; }
+
+    gpu_ctx * g = gpu_create(&m, 512, cache_gb_env());
+    if (!g) return 1;
+    seq_state st;
+    seq_init(&st, &m, 512);
+    cap_list cc = {0}, gc = {0};
+    float * lc = malloc((size_t) m.hp.n_vocab * 4), * lg = malloc((size_t) m.hp.n_vocab * 4);
+
+    int fails = 0;
+    for (int i = 0; i < n_tok; ++i) {
+        cc.n = 0; gc.n = 0;
+        for (int j = 0; j < cc.cap; ++j) cc.e[j].n = 0;
+        for (int j = 0; j < gc.cap; ++j) gc.e[j].n = 0;
+        forward(&m, &st, toks[i], lc, cap_push, &cc);
+        gpu_forward(g, toks[i], lg, cap_push, &gc);
+
+        double worst = 0;
+        const char * worst_key = "";
+        for (int a = 0; a < gc.n; ++a) {
+            for (int b = 0; b < cc.n; ++b) {
+                if (strcmp(gc.e[a].key, cc.e[b].key) || gc.e[a].n != cc.e[b].n) continue;
+                double num = 0, den = 0;
+                for (size_t j = 0; j < gc.e[a].n; ++j) {
+                    const double d = (double) gc.e[a].data[j] - cc.e[b].data[j];
+                    num += d * d;
+                    den += (double) cc.e[b].data[j] * cc.e[b].data[j];
+                }
+                const double rel = sqrt(num / (den > 0 ? den : 1));
+                if (rel > worst) { worst = rel; worst_key = gc.e[a].key; }
+            }
+        }
+        int bc = 0, bg = 0;
+        for (int j = 1; j < m.hp.n_vocab; ++j) { if (lc[j] > lc[bc]) bc = j; if (lg[j] > lg[bg]) bg = j; }
+        char tc[64], tg[64];
+        model_token_text(&m, bc, tc, sizeof(tc));
+        model_token_text(&m, bg, tg, sizeof(tg));
+        printf("token %d: worst rel.err %.1e (%s); next cpu '%s' gpu '%s' %s\n", i, worst, worst_key, tc, tg,
+               worst < 1e-3 && bc == bg ? "ok" : "MISMATCH");
+        fails += !(worst < 1e-3 && bc == bg);
+    }
+    gpu_stats gs = gpu_get_stats(g);
+    printf("\nexpert cache: %llu hits, %llu misses\n%s\n", (unsigned long long) gs.hits, (unsigned long long) gs.misses,
+           fails ? "GPU differs from the CPU reference" : "GPU matches the CPU reference");
+    free(lc); free(lg);
+    seq_free(&st);
+    gpu_free(g);
+    model_free(&m);
+    return fails ? 1 : 0;
+}
+
+static int cmd_gpugen(const char * path, int n_gen, int n_tok, char ** ids) {
+    model m;
+    if (!model_load(&m, path)) return 1;
+    gpu_ctx * g = gpu_create(&m, 4096, cache_gb_env());
+    if (!g) return 1;
+    float * logits = malloc((size_t) m.hp.n_vocab * sizeof(float));
+    char txt[256];
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < n_tok; ++i) {
+        const int tok = atoi(ids[i]);
+        gpu_forward(g, tok, logits, NULL, NULL);
+        model_token_text(&m, tok, txt, sizeof(txt));
+        printf("%s", txt);
+        fflush(stdout);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    const double t_prompt = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+    const gpu_stats s0 = gpu_get_stats(g);
+
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int n_done = 0;
+    for (int i = 0; i < n_gen; ++i) {
+        int best = 0;
+        for (int j = 1; j < m.hp.n_vocab; ++j) if (logits[j] > logits[best]) best = j;
+        if (best == m.hp.eos_token) break;
+        model_token_text(&m, best, txt, sizeof(txt));
+        printf("%s", txt);
+        fflush(stdout);
+        gpu_forward(g, best, logits, NULL, NULL);
+        n_done++;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    const double sec = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+    const gpu_stats s1 = gpu_get_stats(g);
+    const uint64_t h = s1.hits - s0.hits, mi = s1.misses - s0.misses;
+    printf("\n\nprompt: %d tokens in %.2f s | generation: %d tokens in %.2f s = %.2f tok/s\n", n_tok, t_prompt, n_done, sec, n_done / sec);
+    printf("generation: expert cache hit rate %.1f%% (%llu misses), %.0f ms/token waiting on the GPU, %.0f ms/token loading experts\n",
+           100.0 * h / (h + mi ? h + mi : 1), (unsigned long long) mi,
+           1e3 * (s1.t_gpu_wait - s0.t_gpu_wait) / (n_done ? n_done : 1), 1e3 * (s1.t_fill - s0.t_fill) / (n_done ? n_done : 1));
+    printf("prefetch: %llu experts loaded ahead, %llu of them used (%.0f%%)\n",
+           (unsigned long long) (s1.prefetch_loads - s0.prefetch_loads), (unsigned long long) (s1.prefetch_useful - s0.prefetch_useful),
+           100.0 * (s1.prefetch_useful - s0.prefetch_useful) / ((s1.prefetch_loads - s0.prefetch_loads) ? (double) (s1.prefetch_loads - s0.prefetch_loads) : 1.0));
+    printf("memory: dense %.2f GB + expert cache %.2f GB (%d slots)\n", s1.dense_gb, s1.cache_gb, s1.n_slots);
+    printf("per token: %.1f ms wall, %.1f ms GPU executing, %.1f ms CPU waiting on GPU, %.0f dispatches\n",
+           1e3 * sec / (n_done ? n_done : 1), 1e3 * (s1.t_gpu_busy - s0.t_gpu_busy) / (n_done ? n_done : 1),
+           1e3 * (s1.t_gpu_wait - s0.t_gpu_wait) / (n_done ? n_done : 1), (double) (s1.dispatches - s0.dispatches) / (n_done ? n_done : 1));
+    free(logits);
+    gpu_free(g);
+    model_free(&m);
+    return 0;
+}
+
+// matrix-matrix kernels against the CPU dequantizer: dense (77 tokens) and grouped by expert
+static int cmd_mmtest(const char * path) {
+    gguf_model g;
+    if (!gguf_open(&g, path)) return 1;
+    mtl_info mi;
+    if (!mtl_init(&mi)) return 1;
+    int fails = 0;
+    const uint32_t NT = 77;
+    for (uint32_t t = 0; t < GT_COUNT; ++t) {
+        const gguf_tensor * best = NULL;
+        for (uint64_t i = 0; i < g.n_tensors; ++i) {
+            const gguf_tensor * c = &g.tensors[i];
+            if (c->type != t || c->ne[0] % 32 || c->n_dims < 2 || strstr(c->name, "per_layer_token_embd")) continue;
+            if (!best || c->nbytes > best->nbytes) best = c;
+        }
+        if (!best) continue;
+        const uint32_t ne0 = (uint32_t) best->ne[0];
+        const uint32_t ne1 = (uint32_t) (best->ne[1] > 4096 ? 4096 : best->ne[1]);   // one matrix, at most 4096 rows
+        const uint64_t rb = gtype_row_bytes(t, ne0);
+        const bool experts = best->ne[2] > 1;
+
+        mtl_buf * W = mtl_alloc(best->nbytes);
+        memcpy(mtl_contents(W), best->data, best->nbytes);
+        mtl_buf * x = mtl_alloc((size_t) NT * ne0 * 4);
+        mtl_buf * y = mtl_alloc((size_t) NT * best->ne[1] * 4);
+        float * xv = mtl_contents(x);
+        uint32_t seed = 777;
+        for (size_t i = 0; i < (size_t) NT * ne0; ++i) { seed = seed * 1664525u + 1013904223u; xv[i] = (seed >> 8) / 16777216.0f - 0.5f; }
+
+        // dense
+        mtl_begin();
+        mtl_matmul(t, W, 0, rb, ne0, ne1, x, 0, ne0, y, 0, ne1, NT);
+        double sec = mtl_end();
+        const float * yv = mtl_contents(y);
+        float row[16384];
+        double num = 0, den = 0;
+        for (uint32_t r = 0; r < ne1; r += 7) {
+            dequant_row(t, best->data + (uint64_t) r * rb, row, ne0);
+            for (uint32_t tk = 0; tk < NT; tk += 5) {
+                double ref = 0;
+                for (uint32_t i = 0; i < ne0; ++i) ref += (double) row[i] * xv[(size_t) tk * ne0 + i];
+                const double d = yv[(size_t) tk * ne1 + r] - ref;
+                num += d * d; den += ref * ref;
+            }
+        }
+        double rel = sqrt(num / (den > 0 ? den : 1));
+        // timing on a repeat
+        mtl_begin();
+        for (int i = 0; i < 10; ++i) mtl_matmul(t, W, 0, rb, ne0, ne1, x, 0, ne0, y, 0, ne1, NT);
+        sec = mtl_end() / 10;
+        printf("mm   %-8s %-32s %4u x %5u x %2u tok  rel.err %.1e %s  %6.1f us  %6.2f TFLOP/s\n", gtype_name(t), best->name,
+               ne0, ne1, NT, rel, rel < 1e-4 ? "ok  " : "FAIL", sec * 1e6, 2.0 * ne0 * ne1 * NT / sec / 1e12);
+        fails += rel >= 1e-4;
+
+        // grouped by expert: 3 experts share the 77 tokens unevenly, inputs gathered in a scrambled order
+        if (experts) {
+            const uint32_t eid[3] = { 5, 17, 200 }, cnt[3] = { 40, 1, 36 };
+            struct { uint64_t w_off; uint32_t p0, cnt; } ent[3];
+            mtl_buf * eb = mtl_alloc(sizeof(ent));
+            mtl_buf * ib = mtl_alloc(NT * 4);
+            uint32_t * ids = mtl_contents(ib);
+            uint32_t p0 = 0;
+            for (int e = 0; e < 3; ++e) { ent[e].w_off = (uint64_t) eid[e] * best->ne[1] * rb; ent[e].p0 = p0; ent[e].cnt = cnt[e]; p0 += cnt[e]; }
+            memcpy(mtl_contents(eb), ent, sizeof(ent));
+            for (uint32_t i = 0; i < NT; ++i) ids[i] = (i * 31) % NT;
+            const uint32_t rows = (uint32_t) best->ne[1];
+            mtl_begin();
+            mtl_matmul_id(t, W, rb, ne0, rows, eb, 0, 3, 40, ib, 0, x, 0, ne0, y, 0, rows);
+            mtl_end();
+            num = den = 0;
+            for (int e = 0; e < 3; ++e) {
+                for (uint32_t r = 0; r < rows; r += 11) {
+                    dequant_row(t, best->data + ent[e].w_off + (uint64_t) r * rb, row, ne0);
+                    for (uint32_t i = 0; i < cnt[e]; i += 3) {
+                        const uint32_t pp = ent[e].p0 + i;
+                        double ref = 0;
+                        for (uint32_t k = 0; k < ne0; ++k) ref += (double) row[k] * xv[(size_t) ids[pp] * ne0 + k];
+                        const double d = yv[(size_t) pp * rows + r] - ref;
+                        num += d * d; den += ref * ref;
+                    }
+                }
+            }
+            rel = sqrt(num / (den > 0 ? den : 1));
+            printf("mmid %-8s %-32s 3 experts, 77 pairs        rel.err %.1e %s\n", gtype_name(t), best->name, rel, rel < 1e-4 ? "ok" : "FAIL");
+            fails += rel >= 1e-4;
+            mtl_free(eb); mtl_free(ib);
+        }
+        mtl_free(W); mtl_free(x); mtl_free(y);
+    }
+    gguf_close(&g);
+    printf(fails ? "\n%d check(s) failed\n" : "\nall matrix-matrix kernels match the CPU reference\n", fails);
+    return fails ? 1 : 0;
+}
+
+static double rel_err(const float * a, const float * b, int n) {
+    double num = 0, den = 0;
+    for (int i = 0; i < n; ++i) { const double d = (double) a[i] - b[i]; num += d * d; den += (double) b[i] * b[i]; }
+    return sqrt(num / (den > 0 ? den : 1));
+}
+
+static int argmax(const float * x, int n) {
+    int b = 0;
+    for (int i = 1; i < n; ++i) if (x[i] > x[b]) b = i;
+    return b;
+}
+
+// many-token path against one token at a time: same logits after a 64-token prompt, and the state it leaves
+// behind gives the same next step
+static int cmd_batchcheck(const char * path, int n_tok, char ** ids) {
+    model m;
+    if (!model_load(&m, path)) return 1;
+    gpu_ctx * g = gpu_create(&m, 4096, cache_gb_env());
+    if (!g) return 1;
+    const int NV = m.hp.n_vocab, N = 64;
+    float * ref = malloc((size_t) NV * 4), * ref2 = malloc((size_t) NV * 4), * lg = malloc((size_t) NV * 4);
+    int toks[N + 1];
+    for (int i = 0; i < n_tok && i < N; ++i) toks[i] = atoi(ids[i]);
+    for (int i = 0; i < N; ++i) {
+        gpu_forward(g, toks[i], ref, NULL, NULL);
+        if (i + 1 >= n_tok && i + 1 < N) toks[i + 1] = argmax(ref, NV);
+    }
+    toks[N] = argmax(ref, NV);
+    gpu_forward(g, toks[N], ref2, NULL, NULL);
+
+    int bad = 0;
+    const int splits[3][2] = { { 64, 0 }, { 40, 24 }, { 1, 63 } };
+    for (int c = 0; c < 3; ++c) {
+        gpu_reset(g);
+        gpu_forward_batch(g, toks, splits[c][0], lg);
+        if (splits[c][1]) gpu_forward_batch(g, toks + splits[c][0], splits[c][1], lg);
+        const double e1 = rel_err(lg, ref, NV);
+        const int a1 = argmax(lg, NV);
+        gpu_forward(g, toks[N], lg, NULL, NULL);
+        const double e2 = rel_err(lg, ref2, NV);
+        const int a2 = argmax(lg, NV);
+        const bool ok = a1 == toks[N] && a2 == argmax(ref2, NV) && e1 < 0.05 && e2 < 0.05;
+        printf("batch %2d + %2d: logits rel.err %.1e (next %s), then one step rel.err %.1e (next %s)  %s\n",
+               splits[c][0], splits[c][1], e1, a1 == toks[N] ? "same" : "DIFFERENT", e2, a2 == argmax(ref2, NV) ? "same" : "DIFFERENT",
+               ok ? "ok" : "FAIL");
+        bad += !ok;
+    }
+    printf(bad ? "\nbatch path differs\n" : "\nbatch path matches one-token-at-a-time\n");
+    return bad ? 1 : 0;
+}
+
+// prompt reading speed: n tokens (the given ids, repeated) in one call
+static int cmd_ppbench(const char * path, int n, int n_tok, char ** ids) {
+    model m;
+    if (!model_load(&m, path)) return 1;
+    gpu_ctx * g = gpu_create(&m, n + 64 > 4096 ? n + 64 : 4096, cache_gb_env());
+    if (!g) return 1;
+    int * toks = malloc((size_t) n * sizeof(int));
+    for (int i = 0; i < n; ++i) toks[i] = atoi(ids[i % n_tok]);
+    float * lg = malloc((size_t) m.hp.n_vocab * 4);
+    struct timespec a, b;
+    const gpu_stats s0 = gpu_get_stats(g);
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    gpu_forward_batch(g, toks, n, lg);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    const gpu_stats s1 = gpu_get_stats(g);
+    const double sec = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+    printf("prompt: %d tokens in %.2f s = %.1f tok/s | GPU executing %.2f s, loading experts %.2f s, cache misses %llu\n",
+           n, sec, n / sec, s1.t_gpu_busy - s0.t_gpu_busy, s1.t_fill - s0.t_fill, (unsigned long long) (s1.misses - s0.misses));
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s info|kv|ref|gen <model-00001-of-N.gguf> ...\n", argv[0]);
+        return 2;
+    }
+    if (strcmp(argv[1], "gpucheck") == 0 && argc >= 4) return cmd_gpucheck(argv[2], argv[3]);
+    if (strcmp(argv[1], "gpugen") == 0 && argc >= 5) return cmd_gpugen(argv[2], atoi(argv[3]), argc - 4, argv + 4);
+    if (strcmp(argv[1], "batchcheck") == 0 && argc >= 4) return cmd_batchcheck(argv[2], argc - 3, argv + 3);
+    if (strcmp(argv[1], "ppbench") == 0 && argc >= 5) return cmd_ppbench(argv[2], atoi(argv[3]), argc - 4, argv + 4);
+    if (strcmp(argv[1], "mmtest") == 0) return cmd_mmtest(argv[2]);
+    if (strcmp(argv[1], "mvtest") == 0) return cmd_mvtest(argv[2]);
+    if (strcmp(argv[1], "ref") == 0 && argc >= 4) return cmd_ref(argv[2], argv[3]);
+    if (strcmp(argv[1], "gen") == 0 && argc >= 5) return cmd_gen(argv[2], atoi(argv[3]), argc - 4, argv + 4);
+    gguf_model m;
+    if (!gguf_open(&m, argv[2])) return 1;
+
+    int rc = 2;
+    if (strcmp(argv[1], "info") == 0) rc = cmd_info(&m);
+    else if (strcmp(argv[1], "kv") == 0) rc = cmd_kv(&m);
+    else fprintf(stderr, "unknown command %s\n", argv[1]);
+
+    gguf_close(&m);
+    return rc;
+}
+#include "model.h"
+#include "quant.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char * g_arch = "qwen4exp";
+
+static bool fail(const char * what) {
+    fprintf(stderr, "model: %s\n", what);
+    return false;
+}
+
+static bool get_u32(const model * m, const char * key, int * out) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.%s", g_arch, key);
+    uint32_t v;
+    if (!gguf_get_u32(&m->file, k, &v)) {
+        fprintf(stderr, "model: missing key %s\n", k);
+        return false;
+    }
+    *out = (int) v;
+    return true;
+}
+
+static const gguf_tensor * find(const model * m, const char * name, bool required) {
+    const gguf_tensor * t = gguf_find_tensor(&m->file, name);
+    if (!t && required) fprintf(stderr, "model: missing tensor %s\n", name);
+    return t;
+}
+
+static bool get_w(const model * m, wmat * w, const char * name) {
+    const gguf_tensor * t = find(m, name, true);
+    if (!t) return false;
+    if (!quant_supported(t->type)) {
+        fprintf(stderr, "model: %s has unsupported type %s\n", name, gtype_name(t->type));
+        return false;
+    }
+    w->data = t->data;
+    w->type = t->type;
+    w->ne0 = t->ne[0];
+    w->ne1 = t->ne[1];
+    w->ne2 = t->ne[2];
+    w->row_bytes = gtype_row_bytes(t->type, t->ne[0]);
+    return true;
+}
+
+static bool get_f32(const model * m, const float ** out, const char * name, int64_t n) {
+    const gguf_tensor * t = find(m, name, true);
+    if (!t) return false;
+    if (t->type != GT_F32 || t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3] != n) {
+        fprintf(stderr, "model: %s must be f32 with %lld values\n", name, (long long) n);
+        return false;
+    }
+    *out = (const float *) t->data;
+    return true;
+}
+
+#define BLK(fmt) (snprintf(nm, sizeof(nm), "blk.%d." fmt, il), nm)
+
+static bool load_layer(model * m, int il) {
+    const hparams * hp = &m->hp;
+    layer_w * L = &m->layers[il];
+    char nm[128];
+    const int hcd = hp->hc * hp->n_embd;
+
+    bool ok = true;
+    ok &= get_f32(m, &L->hc_attn_norm, BLK("hc_attn_norm.weight"), hcd);
+    ok &= get_w(m, &L->hc_attn_down_inject, BLK("hc_attn_down_inject.weight"));
+    ok &= get_w(m, &L->hc_attn_up, BLK("hc_attn_up.weight"));
+    ok &= get_f32(m, &L->hc_ffn_norm, BLK("hc_ffn_norm.weight"), hcd);
+    ok &= get_w(m, &L->hc_ffn_down_inject, BLK("hc_ffn_down_inject.weight"));
+    ok &= get_w(m, &L->hc_ffn_up, BLK("hc_ffn_up.weight"));
+
+    if (L->recurrent) {
+        ok &= get_w(m, &L->qkv_gate, BLK("attn_qkv_gate.weight"));
+        ok &= get_w(m, &L->beta_alpha, BLK("ssm_beta_alpha.weight"));
+        ok &= get_f32(m, &L->conv1d, BLK("ssm_conv1d.weight"), (int64_t) hp->conv_dim * hp->d_conv);
+        ok &= get_f32(m, &L->dt_bias, BLK("ssm_dt.bias"), hp->n_v_heads);
+        ok &= get_f32(m, &L->ssm_a, BLK("ssm_a"), hp->n_v_heads);
+        ok &= get_f32(m, &L->ssm_norm, BLK("ssm_norm.weight"), hp->d_state);
+        ok &= get_w(m, &L->ssm_out, BLK("ssm_out.weight"));
+    } else {
+        ok &= get_w(m, &L->wq, BLK("attn_q.weight"));
+        ok &= get_w(m, &L->wk, BLK("attn_k.weight"));
+        ok &= get_w(m, &L->wv, BLK("attn_v.weight"));
+        ok &= get_w(m, &L->wo, BLK("attn_output.weight"));
+        ok &= get_f32(m, &L->q_norm, BLK("attn_q_norm.weight"), hp->head_dim);
+        ok &= get_f32(m, &L->k_norm, BLK("attn_k_norm.weight"), hp->head_dim);
+    }
+
+    if (L->ple) {
+        ok &= get_w(m, &L->ple_key, BLK("ple_key.weight"));
+        ok &= get_w(m, &L->ple_value, BLK("ple_value.weight"));
+        ok &= get_f32(m, &L->ple_norm_key, BLK("ple_norm_key.weight"), hcd);
+        ok &= get_f32(m, &L->ple_norm_query, BLK("ple_norm_query.weight"), hcd);
+        ok &= get_f32(m, &L->ple_norm_conv, BLK("ple_norm_conv.weight"), hcd);
+        ok &= get_w(m, &L->ple_conv1d, BLK("ple_conv1d.weight"));
+    }
+
+    ok &= get_f32(m, &L->router, BLK("ffn_gate_inp.weight"), (int64_t) hp->n_expert * hp->n_embd);
+    ok &= get_w(m, &L->gate_exps, BLK("ffn_gate_exps.weight"));
+    ok &= get_w(m, &L->up_exps, BLK("ffn_up_exps.weight"));
+    ok &= get_w(m, &L->down_exps, BLK("ffn_down_exps.weight"));
+    ok &= get_f32(m, &L->shexp_gate, BLK("ffn_gate_inp_shexp.weight"), hp->n_embd);
+    ok &= get_w(m, &L->gate_shexp, BLK("ffn_gate_shexp.weight"));
+    ok &= get_w(m, &L->up_shexp, BLK("ffn_up_shexp.weight"));
+    ok &= get_w(m, &L->down_shexp, BLK("ffn_down_shexp.weight"));
+    return ok;
+}
+
+bool model_load(model * m, const char * path) {
+    memset(m, 0, sizeof(*m));
+    if (!gguf_open(&m->file, path)) return false;
+
+    char arch[64] = "";
+    gguf_get_str(&m->file, "general.architecture", arch, sizeof(arch));
+    if (strcmp(arch, g_arch) != 0) return fail("only the qwen4exp architecture is supported");
+
+    hparams * hp = &m->hp;
+    int block_count, nextn = 0, n_ff_exp = 0, n_ff_sh = 0, ssm_inner, ple_eos = 0;
+    bool ok = true;
+    ok &= get_u32(m, "block_count", &block_count);
+    get_u32(m, "nextn_predict_layers", &nextn);
+    ok &= get_u32(m, "embedding_length", &hp->n_embd);
+    ok &= get_u32(m, "attention.head_count", &hp->n_head);
+    ok &= get_u32(m, "attention.head_count_kv", &hp->n_head_kv);
+    ok &= get_u32(m, "attention.key_length", &hp->head_dim);
+    ok &= get_u32(m, "rope.dimension_count", &hp->rope_dim);
+    ok &= get_u32(m, "expert_count", &hp->n_expert);
+    ok &= get_u32(m, "expert_used_count", &hp->n_expert_used);
+    ok &= get_u32(m, "expert_feed_forward_length", &n_ff_exp);
+    ok &= get_u32(m, "expert_shared_feed_forward_length", &n_ff_sh);
+    ok &= get_u32(m, "ssm.conv_kernel", &hp->d_conv);
+    ok &= get_u32(m, "ssm.state_size", &hp->d_state);
+    ok &= get_u32(m, "ssm.group_count", &hp->n_k_heads);
+    ok &= get_u32(m, "ssm.time_step_rank", &hp->n_v_heads);
+    ok &= get_u32(m, "ssm.inner_size", &ssm_inner);
+    ok &= get_u32(m, "hyper_connection.count", &hp->hc);
+    ok &= get_u32(m, "hyper_connection.low_rank", &hp->hc_lr);
+    ok &= get_u32(m, "ple.ngram_size", &hp->ple_ngram);
+    ok &= get_u32(m, "ple.heads_per_ngram", &hp->ple_heads_per_ngram);
+    ok &= get_u32(m, "ple.conv_kernel", &hp->ple_kernel);
+    ok &= get_u32(m, "ple.eos_token_id", &ple_eos);
+    ok &= get_u32(m, "embedding_length_per_layer_input", &hp->ple_head_dim);
+    if (!ok) return false;
+
+    char k[128];
+    snprintf(k, sizeof(k), "%s.rope.freq_base", g_arch);
+    if (!gguf_get_f32(&m->file, k, &hp->rope_base)) return fail("missing rope.freq_base");
+    snprintf(k, sizeof(k), "%s.attention.layer_norm_rms_epsilon", g_arch);
+    if (!gguf_get_f32(&m->file, k, &hp->eps)) return fail("missing rms epsilon");
+
+    hp->n_layer = block_count - nextn;
+    hp->n_ff_exp = n_ff_exp;
+    hp->n_ff_shexp = n_ff_sh;
+    hp->ple_eos = ple_eos;
+    hp->key_dim = hp->d_state * hp->n_k_heads;
+    hp->value_dim = hp->d_state * hp->n_v_heads;
+    hp->conv_dim = 2 * hp->key_dim + hp->value_dim;
+    hp->ple_n_heads = (hp->ple_ngram - 1) * hp->ple_heads_per_ngram;
+    if (hp->n_layer > MAX_LAYERS || hp->ple_n_heads > MAX_PLE_H || hp->ple_ngram > MAX_NGRAM) return fail("model too large for the fixed limits");
+    if (hp->value_dim != ssm_inner) return fail("ssm inner size does not match heads");
+
+    uint64_t arr[MAX_LAYERS + 8];
+    snprintf(k, sizeof(k), "%s.attention.recurrent_layers", g_arch);
+    if (gguf_get_arr_u64(&m->file, k, arr, MAX_LAYERS + 8) < hp->n_layer) return fail("missing recurrent_layers");
+    for (int il = 0; il < hp->n_layer; ++il) m->layers[il].recurrent = arr[il] != 0;
+
+    snprintf(k, sizeof(k), "%s.ple.layers", g_arch);
+    if (gguf_get_arr_u64(&m->file, k, arr, 4) != 1) return fail("exactly one PLE layer is supported");
+    hp->ple_layer = (int) arr[0];
+    m->layers[hp->ple_layer].ple = true;
+
+    snprintf(k, sizeof(k), "%s.ple.layer_multipliers", g_arch);
+    if (gguf_get_arr_u64(&m->file, k, hp->ple_mult, MAX_NGRAM) < hp->ple_ngram) return fail("missing ple multipliers");
+    snprintf(k, sizeof(k), "%s.ple.head_offsets", g_arch);
+    if (gguf_get_arr_u64(&m->file, k, hp->ple_offset, MAX_PLE_H) < hp->ple_n_heads) return fail("missing ple offsets");
+    snprintf(k, sizeof(k), "%s.ple.head_vocab_sizes", g_arch);
+    if (gguf_get_arr_u64(&m->file, k, hp->ple_vocab, MAX_PLE_H) < hp->ple_n_heads) return fail("missing ple vocab sizes");
+
+    uint32_t eos = 0;
+    gguf_get_u32(&m->file, "tokenizer.ggml.eos_token_id", &eos);
+    hp->eos_token = (int) eos;
+
+    ok &= get_w(m, &m->tok_embd, "token_embd.weight");
+    ok &= get_w(m, &m->output, "output.weight");
+    ok &= get_w(m, &m->ple_table, "per_layer_token_embd.weight");
+    ok &= get_f32(m, &m->hc_head_norm, "output_hc_norm.weight", (int64_t) hp->hc * hp->n_embd);
+    ok &= get_w(m, &m->hc_head_down, "output_hc_down.weight");
+    ok &= get_w(m, &m->hc_head_up, "output_hc_up.weight");
+    if (!ok) return false;
+    hp->n_vocab = (int) m->output.ne1;
+
+    for (int il = 0; il < hp->n_layer; ++il) {
+        if (!load_layer(m, il)) return false;
+    }
+
+    // vocabulary
+    const gguf_kv * tk = gguf_find_kv(&m->file, "tokenizer.ggml.tokens");
+    if (!tk || tk->type != GV_ARR || tk->arr_type != GV_STR) return fail("missing tokenizer.ggml.tokens");
+    m->tok_str = malloc(tk->arr_n * sizeof(*m->tok_str));
+    m->tok_len = malloc(tk->arr_n * sizeof(*m->tok_len));
+    const uint8_t * p = tk->data;
+    for (uint64_t i = 0; i < tk->arr_n; ++i) {
+        uint64_t n;
+        memcpy(&n, p, 8);
+        m->tok_str[i] = p + 8;
+        m->tok_len[i] = (uint32_t) n;
+        p += 8 + n;
+    }
+    return true;
+}
+
+void model_free(model * m) {
+    free(m->tok_str);
+    free(m->tok_len);
+    gguf_close(&m->file);
+}
+
+// GPT-2 maps each byte to a printable code point; this undoes it
+static int unicode_to_byte(uint32_t cp) {
+    if ((cp >= 33 && cp <= 126) || (cp >= 161 && cp <= 172) || (cp >= 174 && cp <= 255)) return (int) cp;
+    int n = 0;
+    for (int b = 0; b < 256; ++b) {
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) continue;
+        if (cp == (uint32_t) (256 + n)) return b;
+        ++n;
+    }
+    return -1;
+}
+
+int model_token_text(const model * m, int tok, char * out, int cap) {
+    if (tok < 0 || tok >= m->hp.n_vocab) return 0;
+    const uint8_t * s = m->tok_str[tok];
+    const uint32_t len = m->tok_len[tok];
+    int o = 0;
+    for (uint32_t i = 0; i < len && o < cap - 1;) {
+        uint32_t cp;
+        int nb;
+        if (s[i] < 0x80) { cp = s[i]; nb = 1; }
+        else if ((s[i] & 0xE0) == 0xC0) { cp = s[i] & 0x1F; nb = 2; }
+        else if ((s[i] & 0xF0) == 0xE0) { cp = s[i] & 0x0F; nb = 3; }
+        else { cp = s[i] & 0x07; nb = 4; }
+        for (int j = 1; j < nb && i + j < len; ++j) cp = (cp << 6) | (s[i + j] & 0x3F);
+        const int b = unicode_to_byte(cp);
+        if (b >= 0) {
+            out[o++] = (char) b;
+        } else {
+            // special tokens are stored as plain text
+            for (int j = 0; j < nb && o < cap - 1; ++j) out[o++] = (char) s[i + j];
+        }
+        i += nb;
+    }
+    out[o] = 0;
+    return o;
+}
+
+bool seq_init(seq_state * s, const model * m, int n_ctx) {
+    const hparams * hp = &m->hp;
+    memset(s, 0, sizeof(*s));
+    s->n_ctx = n_ctx;
+    int n_attn = 0;
+    for (int il = 0; il < hp->n_layer; ++il) n_attn += !m->layers[il].recurrent;
+    const size_t kv = (size_t) n_attn * n_ctx * hp->n_head_kv * hp->head_dim;
+    s->kv_k = calloc(kv, sizeof(float));
+    s->kv_v = calloc(kv, sizeof(float));
+    s->gdn_conv = calloc((size_t) hp->n_layer * (hp->d_conv - 1) * hp->conv_dim, sizeof(float));
+    s->gdn_state = calloc((size_t) hp->n_layer * hp->n_v_heads * hp->d_state * hp->d_state, sizeof(float));
+    s->ple_hist = calloc((size_t) (hp->ple_kernel - 1) * hp->ple_ngram * hp->hc * hp->n_embd, sizeof(float));
+    for (int i = 0; i < MAX_NGRAM; ++i) s->prev_tok[i] = -1;
+    return s->kv_k && s->kv_v && s->gdn_conv && s->gdn_state && s->ple_hist;
+}
+
+void seq_free(seq_state * s) {
+    free(s->kv_k);
+    free(s->kv_v);
+    free(s->gdn_conv);
+    free(s->gdn_state);
+    free(s->ple_hist);
+}
+// Block layouts follow ggml (ggml/src/ggml-common.h). Fields are read by byte offset, so no struct packing is assumed.
+
+#include "quant.h"
+#include "gguf.h"
+#include "quant_tables.h"
+
+#include <string.h>
+
+#define QK_K 256
+
+static inline uint16_t rd16(const uint8_t * p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t rd32(const uint8_t * p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+float fp16_to_f32(uint16_t h) {
+    __fp16 f;
+    memcpy(&f, &h, 2);
+    return (float) f;
+}
+
+float bf16_to_f32(uint16_t h) {
+    uint32_t u = (uint32_t) h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline void scale_min_k4(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// q8_0: d f16 | qs[32] i8
+static void dq_q8_0(const uint8_t * b, float * y, int64_t nb) {
+    for (int64_t i = 0; i < nb; ++i, b += 34, y += 32) {
+        const float d = fp16_to_f32(rd16(b));
+        const int8_t * qs = (const int8_t *) (b + 2);
+        for (int j = 0; j < 32; ++j) y[j] = qs[j] * d;
+    }
+}
+
+// q4_K: d f16 | dmin f16 | scales[12] | qs[128]
+static void dq_q4_K(const uint8_t * b, float * y, int64_t nb) {
+    for (int64_t i = 0; i < nb; ++i, b += 144) {
+        const float d = fp16_to_f32(rd16(b)), min = fp16_to_f32(rd16(b + 2));
+        const uint8_t * sc = b + 4;
+        const uint8_t * q = b + 16;
+        for (int j = 0, is = 0; j < QK_K; j += 64, is += 2, q += 32) {
+            uint8_t s, m;
+            scale_min_k4(is, sc, &s, &m);
+            const float d1 = d * s, m1 = min * m;
+            scale_min_k4(is + 1, sc, &s, &m);
+            const float d2 = d * s, m2 = min * m;
+            for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
+            for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l] >> 4) - m2;
+        }
+    }
+}
+
+// q5_K: d f16 | dmin f16 | scales[12] | qh[32] | qs[128]
+static void dq_q5_K(const uint8_t * b, float * y, int64_t nb) {
+    for (int64_t i = 0; i < nb; ++i, b += 176) {
+        const float d = fp16_to_f32(rd16(b)), min = fp16_to_f32(rd16(b + 2));
+        const uint8_t * sc = b + 4;
+        const uint8_t * qh = b + 16;
+        const uint8_t * ql = b + 48;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0, is = 0; j < QK_K; j += 64, is += 2, ql += 32, u1 <<= 2, u2 <<= 2) {
+            uint8_t s, m;
+            scale_min_k4(is, sc, &s, &m);
+            const float d1 = d * s, m1 = min * m;
+            scale_min_k4(is + 1, sc, &s, &m);
+            const float d2 = d * s, m2 = min * m;
+            for (int l = 0; l < 32; ++l) *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
+            for (int l = 0; l < 32; ++l) *y++ = d2 * ((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
+        }
+    }
+}
+
+// q6_K: ql[128] | qh[64] | scales[16] i8 | d f16
+static void dq_q6_K(const uint8_t * b, float * y, int64_t nb) {
+    for (int64_t i = 0; i < nb; ++i, b += 210) {
+        const uint8_t * ql = b;
+        const uint8_t * qh = b + 128;
+        const int8_t  * sc = (const int8_t *) (b + 192);
+        const float d = fp16_to_f32(rd16(b + 208));
+        for (int n = 0; n < QK_K; n += 128, y += 128, ql += 64, qh += 32, sc += 8) {
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int q1 = (int) ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int q2 = (int) ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                const int q3 = (int) ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int q4 = (int) ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                y[l + 0]  = d * sc[is + 0] * q1;
+                y[l + 32] = d * sc[is + 2] * q2;
+                y[l + 64] = d * sc[is + 4] * q3;
+                y[l + 96] = d * sc[is + 6] * q4;
+            }
+        }
+    }
+}
+
+// iq3_xxs: d f16 | qs[64] grid indices | 8 x u32 (4 x 7-bit sign index, 4-bit scale)
+static void dq_iq3_xxs(const uint8_t * b, float * y, int64_t nb) {
+    for (int64_t i = 0; i < nb; ++i, b += 98) {
+        const float d = fp16_to_f32(rd16(b));
+        const uint8_t * qs = b + 2;
+        const uint8_t * ss = b + 2 + QK_K / 4;
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32, qs += 8) {
+            const uint32_t aux = rd32(ss + 4 * ib32);
+            const float db = d * (0.5f + (aux >> 28)) * 0.5f;
+            for (int l = 0; l < 4; ++l, y += 8) {
+                const uint8_t signs = ksigns_iq2xs[(aux >> 7 * l) & 127];
+                const uint8_t * g1 = (const uint8_t *) (iq3xxs_grid + qs[2 * l + 0]);
+                const uint8_t * g2 = (const uint8_t *) (iq3xxs_grid + qs[2 * l + 1]);
+                for (int j = 0; j < 4; ++j) {
+                    y[j + 0] = db * g1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                    y[j + 4] = db * g2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+                }
+            }
+        }
+    }
+}
+
+// iq3_s: d f16 | qs[64] | qh[8] | signs[32] | scales[4]
+static void dq_iq3_s(const uint8_t * b, float * y, int64_t nb) {
+    for (int64_t i = 0; i < nb; ++i, b += 110) {
+        const float d = fp16_to_f32(rd16(b));
+        const uint8_t * qs = b + 2;
+        const uint8_t * qh = b + 66;
+        const uint8_t * signs = b + 74;
+        const uint8_t * scales = b + 106;
+        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+            const float dbs[2] = { d * (1 + 2 * (scales[ib32 / 2] & 0xf)), d * (1 + 2 * (scales[ib32 / 2] >> 4)) };
+            for (int half = 0; half < 2; ++half) {
+                for (int l = 0; l < 4; ++l, y += 8) {
+                    const uint8_t * g1 = (const uint8_t *) (iq3s_grid + (qs[2 * l + 0] | ((qh[half] << (8 - 2 * l)) & 256)));
+                    const uint8_t * g2 = (const uint8_t *) (iq3s_grid + (qs[2 * l + 1] | ((qh[half] << (7 - 2 * l)) & 256)));
+                    for (int j = 0; j < 4; ++j) {
+                        y[j + 0] = dbs[half] * g1[j] * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                        y[j + 4] = dbs[half] * g2[j] * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+                    }
+                }
+                qs += 8;
+                signs += 4;
+            }
+            qh += 2;
+        }
+    }
+}
+
+// iq4_nl: d f16 | qs[16]
+static void dq_iq4_nl(const uint8_t * b, float * y, int64_t nb) {
+    for (int64_t i = 0; i < nb; ++i, b += 18, y += 32) {
+        const float d = fp16_to_f32(rd16(b));
+        const uint8_t * qs = b + 2;
+        for (int j = 0; j < 16; ++j) {
+            y[j + 0]  = d * kvalues_iq4nl[qs[j] & 0xf];
+            y[j + 16] = d * kvalues_iq4nl[qs[j] >> 4];
+        }
+    }
+}
+
+// iq4_xs: d f16 | scales_h u16 | scales_l[4] | qs[128]
+static void dq_iq4_xs(const uint8_t * b, float * y, int64_t nb) {
+    for (int64_t i = 0; i < nb; ++i, b += 136) {
+        const float d = fp16_to_f32(rd16(b));
+        const uint16_t sh = rd16(b + 2);
+        const uint8_t * sl = b + 4;
+        const uint8_t * qs = b + 8;
+        for (int ib = 0; ib < QK_K / 32; ++ib, y += 32, qs += 16) {
+            const int ls = ((sl[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((sh >> 2 * ib) & 3) << 4);
+            const float dl = d * (ls - 32);
+            for (int j = 0; j < 16; ++j) {
+                y[j + 0]  = dl * kvalues_iq4nl[qs[j] & 0xf];
+                y[j + 16] = dl * kvalues_iq4nl[qs[j] >> 4];
+            }
+        }
+    }
+}
+
+bool quant_supported(uint32_t t) {
+    switch (t) {
+        case GT_F32: case GT_F16: case GT_BF16: case GT_Q8_0: case GT_Q4_K: case GT_Q5_K: case GT_Q6_K:
+        case GT_IQ3_XXS: case GT_IQ3_S: case GT_IQ4_NL: case GT_IQ4_XS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool dequant_row(uint32_t t, const void * src, float * dst, int64_t n) {
+    const uint8_t * b = src;
+    const int64_t blk = gtype_block(t);
+    if (blk <= 0 || n % blk != 0) return false;
+    const int64_t nb = n / blk;
+    switch (t) {
+        case GT_F32:  memcpy(dst, src, (size_t) n * 4); return true;
+        case GT_F16:  for (int64_t i = 0; i < n; ++i) dst[i] = fp16_to_f32(rd16(b + 2 * i)); return true;
+        case GT_BF16: for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(rd16(b + 2 * i)); return true;
+        case GT_Q8_0:    dq_q8_0(b, dst, nb);    return true;
+        case GT_Q4_K:    dq_q4_K(b, dst, nb);    return true;
+        case GT_Q5_K:    dq_q5_K(b, dst, nb);    return true;
+        case GT_Q6_K:    dq_q6_K(b, dst, nb);    return true;
+        case GT_IQ3_XXS: dq_iq3_xxs(b, dst, nb); return true;
+        case GT_IQ3_S:   dq_iq3_s(b, dst, nb);   return true;
+        case GT_IQ4_NL:  dq_iq4_nl(b, dst, nb);  return true;
+        case GT_IQ4_XS:  dq_iq4_xs(b, dst, nb);  return true;
+        default: return false;
+    }
+}
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "metal.h"
+#include "gguf.h"
+
+#include <stdio.h>
+#include <string.h>
+
+// generated by the Makefile from kernels.metal and the lookup tables
+#include "kernels_src.h"
+
+struct mtl_buf {
+    void * obj;   // id<MTLBuffer>, retained
+};
+
+static id<MTLDevice>               g_dev;
+static id<MTLCommandQueue>         g_queue;
+static id<MTLLibrary>              g_lib;
+static id<MTLCommandBuffer>        g_cb;
+static id<MTLComputeCommandEncoder> g_enc;
+static id<MTLComputePipelineState> g_mv[GT_COUNT];
+static id<MTLComputePipelineState> g_mvid[GT_COUNT];
+static id<MTLComputePipelineState> g_mm[GT_COUNT];
+static id<MTLComputePipelineState> g_mmid[GT_COUNT];
+static id<MTLSharedEvent>          g_event;
+static uint64_t g_dispatches;
+static bool g_need_barrier, g_in_group, g_committed;
+
+uint64_t mtl_dispatch_count(void) { return g_dispatches; }
+
+#define MV_ROWS_PER_TG 4
+
+static id<MTLComputePipelineState> make_pipeline(NSString * name) {
+    NSError * err = nil;
+    id<MTLFunction> fn = [g_lib newFunctionWithName:name];
+    if (!fn) {
+        fprintf(stderr, "metal: no kernel %s\n", name.UTF8String);
+        return nil;
+    }
+    id<MTLComputePipelineState> ps = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!ps) fprintf(stderr, "metal: pipeline %s: %s\n", name.UTF8String, err.localizedDescription.UTF8String);
+    return ps;
+}
+
+bool mtl_init(mtl_info * info) {
+    @autoreleasepool {
+        g_dev = MTLCreateSystemDefaultDevice();
+        if (!g_dev) {
+            fprintf(stderr, "metal: no device\n");
+            return false;
+        }
+        g_queue = [g_dev newCommandQueue];
+        if (info) {
+            memset(info, 0, sizeof(*info));
+            snprintf(info->name, sizeof(info->name), "%s", g_dev.name.UTF8String);
+            info->max_working_set  = g_dev.recommendedMaxWorkingSetSize;
+            info->max_buffer       = g_dev.maxBufferLength;
+            info->unified_memory   = g_dev.hasUnifiedMemory;
+            info->has_simdgroup_mm = [g_dev supportsFamily:MTLGPUFamilyApple7];
+        }
+
+        NSError * err = nil;
+        NSString * src = [[NSString alloc] initWithBytes:kernels_full_metal length:kernels_full_metal_len encoding:NSUTF8StringEncoding];
+        MTLCompileOptions * opt = [MTLCompileOptions new];
+        opt.mathMode = MTLMathModeSafe;
+        g_lib = [g_dev newLibraryWithSource:src options:opt error:&err];
+        if (!g_lib) {
+            fprintf(stderr, "metal: kernel compile failed:\n%s\n", err.localizedDescription.UTF8String);
+            return false;
+        }
+
+        const struct { uint32_t t; const char * n; } mv[] = {
+            { GT_Q8_0, "mv_q8_0" }, { GT_IQ4_NL, "mv_iq4_nl" }, { GT_Q4_K, "mv_q4_K" }, { GT_Q6_K, "mv_q6_K" },
+            { GT_IQ3_XXS, "mv_iq3_xxs" }, { GT_IQ3_S, "mv_iq3_s" }, { GT_IQ4_XS, "mv_iq4_xs" },
+            { GT_F32, "mv_f32" }, { GT_F16, "mv_f16" }, { GT_BF16, "mv_bf16" },
+        };
+        for (size_t i = 0; i < sizeof(mv) / sizeof(mv[0]); ++i) {
+            g_mv[mv[i].t] = make_pipeline([NSString stringWithUTF8String:mv[i].n]);
+            g_mvid[mv[i].t] = make_pipeline([NSString stringWithFormat:@"mvid_%s", mv[i].n + 3]);
+            g_mm[mv[i].t] = make_pipeline([NSString stringWithFormat:@"mm_%s", mv[i].n + 3]);
+            g_mmid[mv[i].t] = make_pipeline([NSString stringWithFormat:@"mmid_%s", mv[i].n + 3]);
+            if (!g_mv[mv[i].t] || !g_mvid[mv[i].t] || !g_mm[mv[i].t] || !g_mmid[mv[i].t]) return false;
+        }
+        g_event = [g_dev newSharedEvent];
+        return true;
+    }
+}
+
+mtl_buf * mtl_alloc(size_t size) {
+    id<MTLBuffer> b = [g_dev newBufferWithLength:size options:MTLResourceStorageModeShared];
+    if (!b) return NULL;
+    mtl_buf * r = malloc(sizeof(*r));
+    r->obj = (__bridge_retained void *) b;
+    return r;
+}
+
+mtl_buf * mtl_wrap(void * ptr, size_t size) {
+    id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:ptr length:size options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) return NULL;
+    mtl_buf * r = malloc(sizeof(*r));
+    r->obj = (__bridge_retained void *) b;
+    return r;
+}
+
+void mtl_free(mtl_buf * b) {
+    if (!b) return;
+    id<MTLBuffer> o = (__bridge_transfer id<MTLBuffer>) b->obj;
+    (void) o;
+    free(b);
+}
+
+void * mtl_contents(mtl_buf * b) { return ((__bridge id<MTLBuffer>) b->obj).contents; }
+size_t mtl_size(mtl_buf * b) { return ((__bridge id<MTLBuffer>) b->obj).length; }
+
+// Dispatches run concurrently inside an encoder; a buffer barrier goes before each one unless it is
+// inside a group of independent dispatches (mtl_group_begin/end).
+static void new_encoder(void) {
+    g_enc = [g_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    g_need_barrier = false;
+}
+
+static void pre_dispatch(void) {
+    if (g_need_barrier) [g_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    g_need_barrier = !g_in_group;
+    g_dispatches++;
+}
+
+void mtl_group_begin(void) {
+    if (g_need_barrier) [g_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    g_need_barrier = false;
+    g_in_group = true;
+}
+
+void mtl_group_end(void) {
+    g_in_group = false;
+    g_need_barrier = true;
+}
+
+void mtl_begin(void) {
+    g_cb = [g_queue commandBuffer];
+    g_committed = false;
+    new_encoder();
+}
+
+void mtl_signal_wait(uint64_t signal_value, uint64_t wait_value) {
+    [g_enc endEncoding];
+    [g_cb encodeSignalEvent:g_event value:signal_value];
+    [g_cb encodeWaitForEvent:g_event value:wait_value];
+    new_encoder();
+}
+
+void mtl_commit(void) {
+    [g_enc endEncoding];
+    g_enc = nil;
+    [g_cb commit];
+    g_committed = true;
+}
+
+void mtl_event_wait(uint64_t value) {
+    while (g_event.signaledValue < value) {
+        if (g_cb.status == MTLCommandBufferStatusError) return;
+    }
+}
+
+void mtl_event_signal(uint64_t value) {
+    g_event.signaledValue = value;
+}
+
+uint64_t mtl_event_value(void) {
+    return g_event.signaledValue;
+}
+
+double mtl_end(void) {
+    if (!g_committed) mtl_commit();
+    [g_cb waitUntilCompleted];
+    if (g_cb.status == MTLCommandBufferStatusError) {
+        fprintf(stderr, "metal: command buffer failed: %s\n", g_cb.error.localizedDescription.UTF8String);
+    }
+    const double t = g_cb.GPUEndTime - g_cb.GPUStartTime;
+    g_cb = nil;
+    return t;
+}
+
+bool mtl_has_matvec(uint32_t wtype) {
+    return wtype < GT_COUNT && g_mv[wtype] != nil;
+}
+
+static uint32_t mv_groups(uint32_t ne0, uint32_t ne1) {
+    const uint32_t n_chunks = ne0 / 32;
+    const uint32_t rows_per_sg = n_chunks >= 32 ? 1 : 32 / n_chunks;
+    const uint32_t rows_per_tg = MV_ROWS_PER_TG * rows_per_sg;
+    return (ne1 + rows_per_tg - 1) / rows_per_tg;
+}
+
+static bool mv_shape_ok(uint32_t wtype, uint32_t ne0) {
+    const uint32_t n_chunks = ne0 / 32;
+    return mtl_has_matvec(wtype) && ne0 % 32 == 0 && n_chunks > 0 && (n_chunks >= 32 || (n_chunks & (n_chunks - 1)) == 0);
+}
+
+bool mtl_matvec(uint32_t wtype, mtl_buf * W, size_t w_off, uint64_t row_bytes, uint32_t ne0, uint32_t ne1,
+                mtl_buf * x, size_t x_off, mtl_buf * y, size_t y_off) {
+    if (!mv_shape_ok(wtype, ne0)) return false;
+    struct { uint32_t ne0, ne1; uint64_t row_bytes; } p = { ne0, ne1, row_bytes };
+    pre_dispatch();
+    [g_enc setComputePipelineState:g_mv[wtype]];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) W->obj offset:w_off atIndex:0];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) x->obj offset:x_off atIndex:1];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) y->obj offset:y_off atIndex:2];
+    [g_enc setBytes:&p length:sizeof(p) atIndex:3];
+    [g_enc dispatchThreadgroups:MTLSizeMake(mv_groups(ne0, ne1), 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * MV_ROWS_PER_TG, 1, 1)];
+    return true;
+}
+
+bool mtl_matvec_id(uint32_t wtype, mtl_buf * W, uint64_t row_bytes, uint32_t ne0, uint32_t ne1,
+                   mtl_buf * ent, size_t ent_off, uint32_t n_ent, mtl_buf * x, mtl_buf * y) {
+    if (!mv_shape_ok(wtype, ne0)) return false;
+    struct { uint32_t ne0, ne1; uint64_t row_bytes; } p = { ne0, ne1, row_bytes };
+    pre_dispatch();
+    [g_enc setComputePipelineState:g_mvid[wtype]];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) W->obj offset:0 atIndex:0];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) x->obj offset:0 atIndex:1];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) y->obj offset:0 atIndex:2];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) ent->obj offset:ent_off atIndex:3];
+    [g_enc setBytes:&p length:sizeof(p) atIndex:4];
+    [g_enc dispatchThreadgroups:MTLSizeMake(mv_groups(ne0, ne1), n_ent, 1) threadsPerThreadgroup:MTLSizeMake(32 * MV_ROWS_PER_TG, 1, 1)];
+    return true;
+}
+
+typedef struct { uint32_t ne0, ne1; uint64_t row_bytes; uint32_t n_tok, x_stride, y_stride; } mm_params;
+
+bool mtl_matmul(uint32_t wtype, mtl_buf * W, size_t w_off, uint64_t row_bytes, uint32_t ne0, uint32_t ne1,
+                mtl_buf * x, size_t x_off, uint32_t x_stride, mtl_buf * y, size_t y_off, uint32_t y_stride, uint32_t n_tok) {
+    if (wtype >= GT_COUNT || !g_mm[wtype] || ne0 % 32) return false;
+    const mm_params p = { ne0, ne1, row_bytes, n_tok, x_stride, y_stride };
+    pre_dispatch();
+    [g_enc setComputePipelineState:g_mm[wtype]];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) W->obj offset:w_off atIndex:0];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) x->obj offset:x_off atIndex:1];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) y->obj offset:y_off atIndex:2];
+    [g_enc setBytes:&p length:sizeof(p) atIndex:3];
+    [g_enc dispatchThreadgroups:MTLSizeMake((ne1 + 31) / 32, (n_tok + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return true;
+}
+
+bool mtl_matmul_id(uint32_t wtype, mtl_buf * W, uint64_t row_bytes, uint32_t ne0, uint32_t ne1,
+                   mtl_buf * ent, size_t ent_off, uint32_t n_ent, uint32_t max_cnt, mtl_buf * ids, size_t ids_off,
+                   mtl_buf * x, size_t x_off, uint32_t x_stride, mtl_buf * y, size_t y_off, uint32_t y_stride) {
+    if (wtype >= GT_COUNT || !g_mmid[wtype] || ne0 % 32 || n_ent == 0) return false;
+    const mm_params p = { ne0, ne1, row_bytes, 0, x_stride, y_stride };
+    pre_dispatch();
+    [g_enc setComputePipelineState:g_mmid[wtype]];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) W->obj offset:0 atIndex:0];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) x->obj offset:x_off atIndex:1];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) y->obj offset:y_off atIndex:2];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) ent->obj offset:ent_off atIndex:3];
+    [g_enc setBuffer:(__bridge id<MTLBuffer>) ids->obj offset:ids_off atIndex:4];
+    [g_enc setBytes:&p length:sizeof(p) atIndex:5];
+    [g_enc dispatchThreadgroups:MTLSizeMake((ne1 + 31) / 32, (max_cnt + 31) / 32, n_ent) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return true;
+}
+
+bool mtl_selftest(void) {
+    @autoreleasepool {
+        static NSString * const SRC = @
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void add1(device float * x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += 1.0f; }\n";
+        NSError * err = nil;
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:SRC options:nil error:&err];
+        if (!lib) return false;
+        id<MTLComputePipelineState> ps = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"add1"] error:&err];
+        if (!ps) return false;
+
+        const int n = 1024;
+        id<MTLBuffer> buf = [g_dev newBufferWithLength:n * sizeof(float) options:MTLResourceStorageModeShared];
+        float * x = buf.contents;
+        for (int i = 0; i < n; ++i) x[i] = (float) i;
+
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ps];
+        [enc setBuffer:buf offset:0 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        for (int i = 0; i < n; ++i) {
+            if (x[i] != (float) i + 1.0f) return false;
+        }
+        return true;
+    }
+}
+
+#define MAX_KERNELS 64
+static id<MTLComputePipelineState> g_k[MAX_KERNELS];
+static char g_kname[MAX_KERNELS][48];
+static int g_nk;
+
+int mtl_kernel(const char * name) {
+    for (int i = 0; i < g_nk; ++i) if (strcmp(g_kname[i], name) == 0) return i;
+    if (g_nk == MAX_KERNELS) return -1;
+    id<MTLComputePipelineState> ps = make_pipeline([NSString stringWithUTF8String:name]);
+    if (!ps) return -1;
+    g_k[g_nk] = ps;
+    snprintf(g_kname[g_nk], sizeof(g_kname[g_nk]), "%s", name);
+    return g_nk++;
+}
+
+void mtl_run(int kernel, const mtl_arg * args, int n_args, const void * c0, size_t c0_size, const void * c1, size_t c1_size,
+             uint32_t n_groups, uint32_t group_size) {
+    pre_dispatch();
+    [g_enc setComputePipelineState:g_k[kernel]];
+    for (int i = 0; i < n_args; ++i) {
+        [g_enc setBuffer:(__bridge id<MTLBuffer>) args[i].b->obj offset:args[i].off atIndex:i];
+    }
+    if (c0) [g_enc setBytes:c0 length:c0_size atIndex:n_args];
+    if (c1) [g_enc setBytes:c1 length:c1_size atIndex:n_args + 1];
+    [g_enc dispatchThreadgroups:MTLSizeMake(n_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(group_size, 1, 1)];
+}
+
+
+
+void mtl_run2(int kernel, const mtl_arg * args, int n_args, const void * c0, size_t c0_size,
+              uint32_t n_groups, uint32_t n_rows, uint32_t group_size) {
+    pre_dispatch();
+    [g_enc setComputePipelineState:g_k[kernel]];
+    for (int i = 0; i < n_args; ++i) {
+        [g_enc setBuffer:(__bridge id<MTLBuffer>) args[i].b->obj offset:args[i].off atIndex:i];
+    }
+    if (c0) [g_enc setBytes:c0 length:c0_size atIndex:n_args];
+    [g_enc dispatchThreadgroups:MTLSizeMake(n_groups, n_rows, 1) threadsPerThreadgroup:MTLSizeMake(group_size, 1, 1)];
+}
+// Metal kernels for q4m. Block layouts follow ggml (see quant.c); quant.c is the reference they are tested against.
+
+#include <metal_stdlib>
+using namespace metal;
+
+// ---- lookup tables (filled from quant_tables.h at build time)
+#include "quant_tables_metal.h"
+
+// ---- matrix-vector product: y[r] = W[r] . x
+// One simdgroup per row. A row is cut into chunks of 32 values; lane i takes chunks i, i+32, ...
+// Each type supplies chunk_dot(row, chunk, x): the dot product of 32 dequantized values with x.
+
+struct mv_params {
+    uint ne0;        // values per row
+    uint ne1;        // rows
+    ulong row_bytes;
+};
+
+// one matrix of a batched product: weights at w_off bytes, input and output at x_off and y_off floats
+struct mv_id_entry { ulong w_off; uint x_off, y_off; };
+
+static inline float h2f(device const uchar * p) { return float(*(device const half *) p); }
+
+// q8_0: d f16 | qs[32] i8
+// blocks are 34 bytes, so the quants are only 2-byte aligned: read them as char2
+static inline float dot_q8_0(device const uchar * row, uint c, device const float * x) {
+    device const uchar * b = row + c * 34;
+    device const char2 * qs = (device const char2 *) (b + 2);
+    device const float4 * x4 = (device const float4 *) x;
+    float4 acc = 0;
+    for (int j = 0; j < 8; ++j) {
+        const char2 a = qs[2 * j], c2 = qs[2 * j + 1];
+        acc += float4(a.x, a.y, c2.x, c2.y) * x4[j];
+    }
+    return (acc.x + acc.y + acc.z + acc.w) * h2f(b);
+}
+
+// iq4_nl: d f16 | qs[16]
+static inline float dot_iq4_nl(device const uchar * row, uint c, device const float * x) {
+    device const uchar * b = row + c * 18;
+    device const uchar * qs = b + 2;
+    float s = 0;
+    for (int j = 0; j < 16; ++j) {
+        s += float(kvalues_iq4nl[qs[j] & 0xf]) * x[j];
+        s += float(kvalues_iq4nl[qs[j] >> 4]) * x[j + 16];
+    }
+    return s * h2f(b);
+}
+
+static inline void scale_min_k4(int j, device const uchar * q, thread uchar & d, thread uchar & m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// q4_K: d | dmin | scales[12] | qs[128]; chunk j of 8: nibble half (j & 1) of qs[32*(j/2) ...]
+static inline float dot_q4_K(device const uchar * row, uint c, device const float * x) {
+    device const uchar * b = row + (c / 8) * 144;
+    const int j = c % 8;
+    uchar sc, m;
+    scale_min_k4(j, b + 4, sc, m);
+    const float d = h2f(b) * sc, mn = h2f(b + 2) * m;
+    device const uchar * q = b + 16 + 32 * (j / 2);
+    const int sh = (j & 1) * 4;
+    float s = 0, sx = 0;
+    for (int l = 0; l < 32; ++l) {
+        s += float((q[l] >> sh) & 0xF) * x[l];
+        sx += x[l];
+    }
+    return d * s - mn * sx;
+}
+
+// q6_K: ql[128] | qh[64] | scales[16] i8 | d; chunk j: half n = j/4, quarter qq = j%4
+static inline float dot_q6_K(device const uchar * row, uint c, device const float * x) {
+    device const uchar * b = row + (c / 8) * 210;
+    const int j = c % 8, n = j / 4, qq = j % 4;
+    device const uchar * ql = b + 64 * n + (qq & 1) * 32;
+    device const uchar * qh = b + 128 + 32 * n;
+    device const char * sc = (device const char *) (b + 192) + 8 * n + 2 * qq;
+    const int lsh = (qq / 2) * 4, hsh = qq * 2;
+    const float d = h2f(b + 208);
+    float s0 = 0, s1 = 0;
+    for (int l = 0; l < 16; ++l) {
+        s0 += float(int(((ql[l] >> lsh) & 0xF) | (((qh[l] >> hsh) & 3) << 4)) - 32) * x[l];
+        s1 += float(int(((ql[l + 16] >> lsh) & 0xF) | (((qh[l + 16] >> hsh) & 3) << 4)) - 32) * x[l + 16];
+    }
+    return d * (float(sc[0]) * s0 + float(sc[1]) * s1);
+}
+
+// iq3_xxs: d | qs[64] | 8 x u32 (sign indices + scale); chunk = one ib32
+static inline float dot_iq3_xxs(device const uchar * row, uint c, device const float * x) {
+    device const uchar * b = row + (c / 8) * 98;
+    const int ib = c % 8;
+    device const uchar * qs = b + 2 + 8 * ib;
+    device const uchar * ss = b + 2 + 64 + 4 * ib;
+    const uint aux = uint(ss[0]) | (uint(ss[1]) << 8) | (uint(ss[2]) << 16) | (uint(ss[3]) << 24);
+    const float db = h2f(b) * (0.5f + float(aux >> 28)) * 0.5f;
+    float s = 0;
+    for (int l = 0; l < 4; ++l) {
+        const uchar signs = ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        const uint g1 = iq3xxs_grid[qs[2 * l + 0]], g2 = iq3xxs_grid[qs[2 * l + 1]];
+        for (int k = 0; k < 4; ++k) {
+            const float v1 = float((g1 >> (8 * k)) & 0xff), v2 = float((g2 >> (8 * k)) & 0xff);
+            s += (signs & kmask_iq2xs[k]     ? -v1 : v1) * x[8 * l + k];
+            s += (signs & kmask_iq2xs[k + 4] ? -v2 : v2) * x[8 * l + k + 4];
+        }
+    }
+    return db * s;
+}
+
+// iq3_s: d | qs[64] | qh[8] | signs[32] | scales[4]; chunk = one ib32
+static inline float dot_iq3_s(device const uchar * row, uint c, device const float * x) {
+    device const uchar * b = row + (c / 8) * 110;
+    const int ib = c % 8;
+    device const uchar * qs = b + 2 + 8 * ib;
+    const uint qh = b[66 + ib];
+    device const uchar * signs = b + 74 + 4 * ib;
+    const uchar scb = b[106 + ib / 2];
+    const float db = h2f(b) * float(1 + 2 * ((ib & 1) ? (scb >> 4) : (scb & 0xf)));
+    float s = 0;
+    for (int l = 0; l < 4; ++l) {
+        const uint g1 = iq3s_grid[qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256)];
+        const uint g2 = iq3s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
+        for (int k = 0; k < 4; ++k) {
+            const float v1 = float((g1 >> (8 * k)) & 0xff), v2 = float((g2 >> (8 * k)) & 0xff);
+            s += (signs[l] & kmask_iq2xs[k]     ? -v1 : v1) * x[8 * l + k];
+            s += (signs[l] & kmask_iq2xs[k + 4] ? -v2 : v2) * x[8 * l + k + 4];
+        }
+    }
+    return db * s;
+}
+
+// iq4_xs: d | scales_h u16 | scales_l[4] | qs[128]; chunk = one ib of 32
+static inline float dot_iq4_xs(device const uchar * row, uint c, device const float * x) {
+    device const uchar * b = row + (c / 8) * 136;
+    const int ib = c % 8;
+    const uint sh = uint(b[2]) | (uint(b[3]) << 8);
+    const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xf) | (((sh >> (2 * ib)) & 3) << 4);
+    device const uchar * qs = b + 8 + 16 * ib;
+    float s = 0;
+    for (int j = 0; j < 16; ++j) {
+        s += float(kvalues_iq4nl[qs[j] & 0xf]) * x[j];
+        s += float(kvalues_iq4nl[qs[j] >> 4]) * x[j + 16];
+    }
+    return h2f(b) * float(ls - 32) * s;
+}
+
+static inline float dot_f32(device const uchar * row, uint c, device const float * x) {
+    device const float * w = (device const float *) row + 32 * c;
+    float s = 0;
+    for (int j = 0; j < 32; ++j) s += w[j] * x[j];
+    return s;
+}
+
+static inline float dot_f16(device const uchar * row, uint c, device const float * x) {
+    device const half * w = (device const half *) row + 32 * c;
+    float s = 0;
+    for (int j = 0; j < 32; ++j) s += float(w[j]) * x[j];
+    return s;
+}
+
+static inline float dot_bf16(device const uchar * row, uint c, device const float * x) {
+    device const ushort * w = (device const ushort *) row + 32 * c;
+    float s = 0;
+    for (int j = 0; j < 32; ++j) s += as_type<float>(uint(w[j]) << 16) * x[j];
+    return s;
+}
+
+#define MV_ROWS_PER_TG 4
+
+// A row with fewer than 32 chunks shares its simdgroup with other rows: lpr lanes per row, 32 / lpr rows.
+// n_chunks must then be a power of two (rows of 256 or 512 values here). All lanes reach the shuffles.
+#define MV_BODY(T, WB, XB, YB)                                                               \
+    const uint n_chunks = p.ne0 / 32;                                                        \
+    const uint lpr = n_chunks >= 32 ? 32 : n_chunks;                                         \
+    const uint r = (tg * MV_ROWS_PER_TG + sg) * (32 / lpr) + lane / lpr;                     \
+    const uint sub = lane % lpr;                                                             \
+    float s = 0;                                                                             \
+    if (r < p.ne1) {                                                                         \
+        device const uchar * row = (WB) + (ulong) r * p.row_bytes;                           \
+        for (uint c = sub; c < n_chunks; c += lpr) s += dot_##T(row, c, (XB) + 32 * c);      \
+    }                                                                                        \
+    for (uint o = lpr / 2; o > 0; o /= 2) s += simd_shuffle_xor(s, o);                       \
+    if (sub == 0 && r < p.ne1) (YB)[r] = s;
+
+#define MV_KERNEL(T)                                                                         \
+kernel void mv_##T(device const uchar * W [[buffer(0)]],                                     \
+                   device const float * x [[buffer(1)]],                                     \
+                   device float * y [[buffer(2)]],                                           \
+                   constant mv_params & p [[buffer(3)]],                                     \
+                   uint tg [[threadgroup_position_in_grid]],                                 \
+                   uint sg [[simdgroup_index_in_threadgroup]],                               \
+                   uint lane [[thread_index_in_simdgroup]]) {                                \
+    MV_BODY(T, W, x, y)                                                                      \
+}                                                                                            \
+kernel void mvid_##T(device const uchar * W [[buffer(0)]],                                   \
+                     device const float * x [[buffer(1)]],                                   \
+                     device float * y [[buffer(2)]],                                         \
+                     device const mv_id_entry * ent [[buffer(3)]],                           \
+                     constant mv_params & p [[buffer(4)]],                                   \
+                     uint2 tg2 [[threadgroup_position_in_grid]],                             \
+                     uint sg [[simdgroup_index_in_threadgroup]],                             \
+                     uint lane [[thread_index_in_simdgroup]]) {                              \
+    const uint tg = tg2.x;                                                                   \
+    const mv_id_entry e = ent[tg2.y];                                                        \
+    MV_BODY(T, W + e.w_off, x + e.x_off, y + e.y_off)                                        \
+}
+
+MV_KERNEL(q8_0)
+MV_KERNEL(iq4_nl)
+MV_KERNEL(q4_K)
+MV_KERNEL(q6_K)
+MV_KERNEL(iq3_xxs)
+MV_KERNEL(iq3_s)
+MV_KERNEL(iq4_xs)
+MV_KERNEL(f32)
+MV_KERNEL(f16)
+MV_KERNEL(bf16)
+
+// ---------------------------------------------------------------------------------------------
+// One-token building blocks of the forward pass. Shapes are for a single token; see forward.c for the math.
+
+static inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
+static inline float silu(float x) { return x / (1.0f + exp(-x)); }
+
+// sum over the whole threadgroup; sh needs one float per simdgroup
+static inline float tg_sum(float v, threadgroup float * sh, uint tid, uint ntg) {
+    const uint lane = tid % 32, sg = tid / 32, nsg = (ntg + 31) / 32;
+    v = simd_sum(v);
+    if (lane == 0) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = 0;
+    for (uint i = 0; i < nsg; ++i) r += sh[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+static inline float tg_max(float v, threadgroup float * sh, uint tid, uint ntg) {
+    const uint lane = tid % 32, sg = tid / 32, nsg = (ntg + 31) / 32;
+    v = simd_max(v);
+    if (lane == 0) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = -INFINITY;
+    for (uint i = 0; i < nsg; ++i) r = max(r, sh[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+// RMS (or L2) norm of n_groups vectors of n values; one threadgroup per vector.
+// y[g*y_stride + i] = x[g*x_stride + i] * scale * w[g*w_stride + i]
+struct norm_params { uint n, x_stride, y_stride, w_stride, has_w, l2; float eps; };
+
+kernel void rmsnorm_g(device const float * x [[buffer(0)]], device const float * w [[buffer(1)]],
+                      device float * y [[buffer(2)]], constant norm_params & p [[buffer(3)]],
+                      uint g [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                      uint ntg [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    device const float * xg = x + g * p.x_stride;
+    float ss = 0;
+    for (uint i = tid; i < p.n; i += ntg) ss += xg[i] * xg[i];
+    ss = tg_sum(ss, sh, tid, ntg);
+    const float scale = p.l2 ? rsqrt(ss + p.eps) : rsqrt(ss / p.n + p.eps);
+    for (uint i = tid; i < p.n; i += ntg) {
+        const float wi = p.has_w ? w[g * p.w_stride + i] : 1.0f;
+        y[g * p.y_stride + i] = xg[i] * scale * wi;
+    }
+}
+
+// after the hc down projection: lo[0, n_lo) = silu(lo / hc), lo[n_lo, n_lo + hc) = inject / hc
+struct hc_params { uint n, hc, n_lo; };
+
+kernel void hc_act(device float * lo [[buffer(0)]], constant hc_params & p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.n_lo + p.hc) return;
+    const float v = lo[i] / float(p.hc);
+    lo[i] = i < p.n_lo ? silu(v) : v;
+}
+
+// mixed[e] = mean over streams of xn[s][e] * sigmoid(gate[s][e])
+kernel void hc_collapse(device const float * xn [[buffer(0)]], device const float * gate [[buffer(1)]],
+                        device float * mixed [[buffer(2)]], constant hc_params & p [[buffer(3)]],
+                        uint e [[thread_position_in_grid]]) {
+    if (e >= p.n) return;
+    float acc = 0;
+    for (uint s = 0; s < p.hc; ++s) acc += xn[s * p.n + e] * sigm(gate[s * p.n + e]);
+    mixed[e] = acc / float(p.hc);
+}
+
+// R[s][e] += out[e] * 2 * sigmoid(inject[s])
+kernel void hc_combine(device float * R [[buffer(0)]], device const float * out [[buffer(1)]],
+                       device const float * inject [[buffer(2)]], constant hc_params & p [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.hc) return;
+    const uint s = i / p.n, e = i % p.n;
+    R[i] += out[e] * 2.0f * sigm(inject[s]);
+}
+
+// GDN causal conv + silu over C channels, history of K-1 inputs per channel (oldest first, shifted in place);
+// threads below Hv also make beta = sigmoid(b) and g = softplus(a + dt) * ssm_a
+struct gdn_conv_params { uint C, K, Hv; };
+
+kernel void gdn_conv(device const float * qkv [[buffer(0)]], device float * hist [[buffer(1)]],
+                     device const float * w [[buffer(2)]], device float * out [[buffer(3)]],
+                     device const float * ba [[buffer(4)]], device const float * dt [[buffer(5)]],
+                     device const float * ssm_a [[buffer(6)]], device float * beta_g [[buffer(7)]],
+                     constant gdn_conv_params & p [[buffer(8)]], uint c [[thread_position_in_grid]]) {
+    if (c < p.Hv) {
+        beta_g[c] = sigm(ba[c]);
+        const float a = ba[p.Hv + c] + dt[c];
+        beta_g[p.Hv + c] = (a > 20.0f ? a : (a < -15.0f ? exp(a) : log(1.0f + exp(a)))) * ssm_a[c];
+    }
+    if (c >= p.C) return;
+    device const float * wc = w + c * p.K;
+    float acc = wc[p.K - 1] * qkv[c];
+    for (uint k = 0; k + 1 < p.K; ++k) acc += wc[k] * hist[k * p.C + c];
+    for (uint k = 0; k + 2 < p.K; ++k) hist[k * p.C + c] = hist[(k + 1) * p.C + c];
+    hist[(p.K - 2) * p.C + c] = qkv[c];
+    out[c] = silu(acc);
+}
+
+// delta rule for one value head per threadgroup; thread j owns row j of the transposed state M[j][i] = S[i][j]
+struct gdn_step_params { uint S, Hk; float scale; };
+
+kernel void gdn_step(device const float * q [[buffer(0)]], device const float * k [[buffer(1)]],
+                     device const float * v [[buffer(2)]], device const float * beta_g [[buffer(3)]],
+                     device float * state [[buffer(4)]], device float * o [[buffer(5)]],
+                     constant gdn_step_params & p [[buffer(6)]], constant uint & Hv [[buffer(7)]],
+                     uint h [[threadgroup_position_in_grid]], uint j [[thread_position_in_threadgroup]]) {
+    threadgroup float qs[256], ks[256];
+    const uint S = p.S, hk = h % p.Hk;
+    for (uint i = j; i < S; i += 128) { qs[i] = q[hk * S + i]; ks[i] = k[hk * S + i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (j >= S) return;
+
+    const float beta = beta_g[h], decay = exp(beta_g[Hv + h]);
+    device float * M = state + ((ulong) h * S + j) * S;
+    float d = 0;
+    for (uint i = 0; i < S; ++i) {
+        const float m = M[i] * decay;
+        M[i] = m;
+        d += m * ks[i];
+    }
+    const float delta = (v[h * S + j] - d) * beta;
+    float acc = 0;
+    for (uint i = 0; i < S; ++i) {
+        const float m = M[i] + delta * ks[i];
+        M[i] = m;
+        acc += m * qs[i];
+    }
+    o[h * S + j] = acc * p.scale;
+}
+
+// y = y * sigmoid(z), elementwise
+kernel void mul_sigmoid(device float * y [[buffer(0)]], device const float * z [[buffer(1)]],
+                        constant uint & n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) y[i] *= sigm(z[i]);
+}
+
+// full attention: per-head RMSNorm and NEOX RoPE on q and k, then k and v go to the cache at pos.
+// threadgroups [0, H) are query heads (read from the [q | gate] pairs), [H, H + Hkv) key heads.
+struct attn_params { uint D, H, Hkv, rope_dim, pos, n_kv; float base, eps, scale; };
+
+kernel void attn_prep(device const float * qg [[buffer(0)]], device const float * kin [[buffer(1)]],
+                      device const float * vin [[buffer(2)]], device const float * q_norm [[buffer(3)]],
+                      device const float * k_norm [[buffer(4)]], device float * q [[buffer(5)]],
+                      device float * kc [[buffer(6)]], device float * vc [[buffer(7)]],
+                      constant attn_params & p [[buffer(8)]],
+                      uint g [[threadgroup_position_in_grid]], uint i [[thread_position_in_threadgroup]],
+                      uint ntg [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    threadgroup float buf[512];
+    const bool is_q = g < p.H;
+    const uint h = is_q ? g : g - p.H;
+    device const float * src = is_q ? qg + h * 2 * p.D : kin + h * p.D;
+    device const float * w = is_q ? q_norm : k_norm;
+
+    const float xi = i < p.D ? src[i] : 0.0f;
+    const float ss = tg_sum(xi * xi, sh, i, ntg);
+    const float scale = rsqrt(ss / p.D + p.eps);
+    if (i < p.D) buf[i] = xi * scale * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float r = i < p.D ? buf[i] : 0.0f;
+    const uint half_d = p.rope_dim / 2;
+    if (i < p.rope_dim) {
+        const uint pi = i % half_d;
+        const float theta = float(p.pos) * pow(p.base, -2.0f * float(pi) / float(p.rope_dim));
+        const float c = cos(theta), s = sin(theta);
+        const float x0 = buf[pi], x1 = buf[pi + half_d];
+        r = i < half_d ? x0 * c - x1 * s : x0 * s + x1 * c;
+    }
+    if (i >= p.D) return;
+    if (is_q) {
+        q[h * p.D + i] = r;
+    } else {
+        const ulong row = (ulong) p.pos * p.Hkv * p.D + h * p.D;
+        kc[row + i] = r;
+        vc[row + i] = vin[h * p.D + i];
+    }
+}
+
+// one query head per threadgroup: softmax(q . k_t * scale) over the cache, times v, then times sigmoid(gate)
+kernel void attn_decode(device const float * q [[buffer(0)]], device const float * qg [[buffer(1)]],
+                        device const float * kc [[buffer(2)]], device const float * vc [[buffer(3)]],
+                        device float * o [[buffer(4)]], constant attn_params & p [[buffer(5)]],
+                        uint h [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                        uint ntg [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    threadgroup float sc[4096];
+    threadgroup float qs[512];
+    const uint D = p.D, hk = h / (p.H / p.Hkv), row = p.Hkv * D;
+    for (uint i = tid; i < D; i += ntg) qs[i] = q[h * D + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float mx = -INFINITY;
+    for (uint t = tid; t < p.n_kv; t += ntg) {
+        device const float * kt = kc + (ulong) t * row + hk * D;
+        float d = 0;
+        for (uint i = 0; i < D; ++i) d += qs[i] * kt[i];
+        d *= p.scale;
+        sc[t] = d;
+        mx = max(mx, d);
+    }
+    mx = tg_max(mx, sh, tid, ntg);
+    float sum = 0;
+    for (uint t = tid; t < p.n_kv; t += ntg) {
+        const float e = exp(sc[t] - mx);
+        sc[t] = e;
+        sum += e;
+    }
+    sum = tg_sum(sum, sh, tid, ntg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < D; i += ntg) {
+        float acc = 0;
+        for (uint t = 0; t < p.n_kv; ++t) acc += sc[t] * vc[(ulong) t * row + hk * D + i];
+        o[h * D + i] = acc / sum * sigm(qg[h * 2 * D + D + i]);
+    }
+}
+
+// h = silu(g) * u for n values
+kernel void swiglu(device const float * g [[buffer(0)]], device const float * u [[buffer(1)]],
+                   device float * h [[buffer(2)]], constant uint & n [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) h[i] = silu(g[i]) * u[i];
+}
+
+// y[e] = sum_k w[k] * d[k][e] for the routed experts, plus sigmoid(shared_logit) * d[n_used][e]
+struct moe_params { uint n, n_used; };
+
+kernel void moe_sum(device const float * d [[buffer(0)]], device const float * w [[buffer(1)]],
+                    device const float * sh_logit [[buffer(2)]], device float * y [[buffer(3)]],
+                    constant moe_params & p [[buffer(4)]], uint e [[thread_position_in_grid]]) {
+    if (e >= p.n) return;
+    float acc = 0;
+    for (uint k = 0; k < p.n_used; ++k) acc += w[k] * d[k * p.n + e];
+    y[e] = acc + sigm(sh_logit[0]) * d[p.n_used * p.n + e];
+}
+
+// engram gate per stream: sigmoid(signed sqrt(<key_s, query_s> / sqrt(n))); key and query already normed
+kernel void ple_gate(device const float * key [[buffer(0)]], device const float * query [[buffer(1)]],
+                     device float * gate [[buffer(2)]], constant hc_params & p [[buffer(3)]],
+                     uint s [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                     uint ntg [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    float d = 0;
+    for (uint e = tid; e < p.n; e += ntg) d += key[s * p.n + e] * query[s * p.n + e];
+    d = tg_sum(d, sh, tid, ntg) / sqrt(float(p.n));
+    const float mag = sqrt(max(abs(d), 1e-6f));
+    if (tid == 0) gate[s] = sigm(d > 0 ? mag : (d < 0 ? -mag : 0.0f));
+}
+
+// engram output per stream: gated = value * gate[s]; normed = rmsnorm(gated) * w;
+// conv over the history (dilation ngram, kernel K), silu; R += gated + conv; history shifted in place
+struct ple_params { uint n, hc, K, NG; float eps; };
+
+kernel void ple_apply(device const float * value [[buffer(0)]], device const float * gate [[buffer(1)]],
+                      device const float * w_norm [[buffer(2)]], device const half * conv_w [[buffer(3)]],
+                      device float * hist [[buffer(4)]], device float * R [[buffer(5)]],
+                      constant ple_params & p [[buffer(6)]],
+                      uint s [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                      uint ntg [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    const float gs = gate[s];
+    float ss = 0;
+    for (uint e = tid; e < p.n; e += ntg) { const float v = value[e] * gs; ss += v * v; }
+    ss = tg_sum(ss, sh, tid, ntg);
+    const float scale = rsqrt(ss / p.n + p.eps);
+
+    const uint hcd = p.n * p.hc, n_hist = (p.K - 1) * p.NG;
+    for (uint e = tid; e < p.n; e += ntg) {
+        const uint c = s * p.n + e;
+        const float gated = value[e] * gs;
+        const float normed = gated * scale * w_norm[c];
+        device const half * wc = conv_w + c * p.K;
+        float acc = float(wc[p.K - 1]) * normed;
+        for (uint k = 0; k + 1 < p.K; ++k) acc += float(wc[k]) * hist[(n_hist - (p.K - 1 - k) * p.NG) * hcd + c];
+        for (uint i = 0; i + 1 < n_hist; ++i) hist[i * hcd + c] = hist[(i + 1) * hcd + c];
+        hist[(n_hist - 1) * hcd + c] = normed;
+        R[c] += gated + silu(acc);
+    }
+}
+
+kernel void copy_f32(device const float * x [[buffer(0)]], device float * y [[buffer(1)]],
+                     constant uint & n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) y[i] = x[i];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Matrix-matrix products for many tokens: Y[t][r] = sum_k W[r][k] X[t][k].
+// deq_T writes the 32 values of chunk c of a row; the same block layouts as dot_T above.
+
+typedef threadgroup float * tgf;
+
+static inline void deq_q8_0(device const uchar * row, uint c, tgf o) {
+    device const uchar * b = row + c * 34;
+    device const char * qs = (device const char *) (b + 2);
+    const float d = h2f(b);
+    for (int j = 0; j < 32; ++j) o[j] = float(qs[j]) * d;
+}
+
+static inline void deq_iq4_nl(device const uchar * row, uint c, tgf o) {
+    device const uchar * b = row + c * 18;
+    const float d = h2f(b);
+    for (int j = 0; j < 16; ++j) {
+        o[j] = d * float(kvalues_iq4nl[b[2 + j] & 0xf]);
+        o[j + 16] = d * float(kvalues_iq4nl[b[2 + j] >> 4]);
+    }
+}
+
+static inline void deq_q4_K(device const uchar * row, uint c, tgf o) {
+    device const uchar * b = row + (c / 8) * 144;
+    const int j = c % 8;
+    uchar sc, m;
+    scale_min_k4(j, b + 4, sc, m);
+    const float d = h2f(b) * sc, mn = h2f(b + 2) * m;
+    device const uchar * q = b + 16 + 32 * (j / 2);
+    const int sh = (j & 1) * 4;
+    for (int l = 0; l < 32; ++l) o[l] = d * float((q[l] >> sh) & 0xF) - mn;
+}
+
+static inline void deq_q6_K(device const uchar * row, uint c, tgf o) {
+    device const uchar * b = row + (c / 8) * 210;
+    const int j = c % 8, n = j / 4, qq = j % 4;
+    device const uchar * ql = b + 64 * n + (qq & 1) * 32;
+    device const uchar * qh = b + 128 + 32 * n;
+    device const char * sc = (device const char *) (b + 192) + 8 * n + 2 * qq;
+    const int lsh = (qq / 2) * 4, hsh = qq * 2;
+    const float d = h2f(b + 208);
+    for (int l = 0; l < 32; ++l) {
+        o[l] = d * float(sc[l / 16]) * float(int(((ql[l] >> lsh) & 0xF) | (((qh[l] >> hsh) & 3) << 4)) - 32);
+    }
+}
+
+static inline void deq_iq3_xxs(device const uchar * row, uint c, tgf o) {
+    device const uchar * b = row + (c / 8) * 98;
+    const int ib = c % 8;
+    device const uchar * qs = b + 2 + 8 * ib;
+    device const uchar * ss = b + 2 + 64 + 4 * ib;
+    const uint aux = uint(ss[0]) | (uint(ss[1]) << 8) | (uint(ss[2]) << 16) | (uint(ss[3]) << 24);
+    const float db = h2f(b) * (0.5f + float(aux >> 28)) * 0.5f;
+    for (int l = 0; l < 4; ++l) {
+        const uchar signs = ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        const uint g1 = iq3xxs_grid[qs[2 * l + 0]], g2 = iq3xxs_grid[qs[2 * l + 1]];
+        for (int k = 0; k < 4; ++k) {
+            const float v1 = float((g1 >> (8 * k)) & 0xff), v2 = float((g2 >> (8 * k)) & 0xff);
+            o[8 * l + k]     = db * (signs & kmask_iq2xs[k]     ? -v1 : v1);
+            o[8 * l + k + 4] = db * (signs & kmask_iq2xs[k + 4] ? -v2 : v2);
+        }
+    }
+}
+
+static inline void deq_iq3_s(device const uchar * row, uint c, tgf o) {
+    device const uchar * b = row + (c / 8) * 110;
+    const int ib = c % 8;
+    device const uchar * qs = b + 2 + 8 * ib;
+    const uint qh = b[66 + ib];
+    device const uchar * signs = b + 74 + 4 * ib;
+    const uchar scb = b[106 + ib / 2];
+    const float db = h2f(b) * float(1 + 2 * ((ib & 1) ? (scb >> 4) : (scb & 0xf)));
+    for (int l = 0; l < 4; ++l) {
+        const uint g1 = iq3s_grid[qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256)];
+        const uint g2 = iq3s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
+        for (int k = 0; k < 4; ++k) {
+            const float v1 = float((g1 >> (8 * k)) & 0xff), v2 = float((g2 >> (8 * k)) & 0xff);
+            o[8 * l + k]     = db * (signs[l] & kmask_iq2xs[k]     ? -v1 : v1);
+            o[8 * l + k + 4] = db * (signs[l] & kmask_iq2xs[k + 4] ? -v2 : v2);
+        }
+    }
+}
+
+static inline void deq_iq4_xs(device const uchar * row, uint c, tgf o) {
+    device const uchar * b = row + (c / 8) * 136;
+    const int ib = c % 8;
+    const uint sh = uint(b[2]) | (uint(b[3]) << 8);
+    const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xf) | (((sh >> (2 * ib)) & 3) << 4);
+    device const uchar * qs = b + 8 + 16 * ib;
+    const float d = h2f(b) * float(ls - 32);
+    for (int j = 0; j < 16; ++j) {
+        o[j] = d * float(kvalues_iq4nl[qs[j] & 0xf]);
+        o[j + 16] = d * float(kvalues_iq4nl[qs[j] >> 4]);
+    }
+}
+
+static inline void deq_f32(device const uchar * row, uint c, tgf o) {
+    device const float * w = (device const float *) row + 32 * c;
+    for (int j = 0; j < 32; ++j) o[j] = w[j];
+}
+
+static inline void deq_f16(device const uchar * row, uint c, tgf o) {
+    device const half * w = (device const half *) row + 32 * c;
+    for (int j = 0; j < 32; ++j) o[j] = float(w[j]);
+}
+
+static inline void deq_bf16(device const uchar * row, uint c, tgf o) {
+    device const ushort * w = (device const ushort *) row + 32 * c;
+    for (int j = 0; j < 32; ++j) o[j] = as_type<float>(uint(w[j]) << 16);
+}
+
+struct mm_params {
+    uint ne0, ne1;       // values per weight row, weight rows
+    ulong row_bytes;
+    uint n_tok;          // tokens (mm) or unused (mm_id)
+    uint x_stride, y_stride;
+};
+
+// one expert's share of a batched product: weights at w_off; pair rows [p0, p0 + cnt) of the output,
+// whose inputs are rows ids[p] of x
+struct mm_entry { ulong w_off; uint p0, cnt; };
+
+// 32 weight rows x 32 tokens per threadgroup of 4 simdgroups; each simdgroup makes 16 tokens x 16 rows.
+// W tile and X tile go through threadgroup memory in steps of 32 values of k.
+#define MM_CORE(T, WB, XROW, YROW, NT)                                                       \
+    threadgroup float Ws[32 * 32];                                                           \
+    threadgroup float Xs[32 * 32];                                                           \
+    threadgroup float Cs[32 * 32];                                                           \
+    const uint sr = sg % 2, st = sg / 2;                                                     \
+    simdgroup_float8x8 acc[2][2];                                                            \
+    for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    for (uint k0 = 0; k0 < p.ne0; k0 += 32) {                                                \
+        if (tid < 32) {                                                                      \
+            const uint r = r0 + tid;                                                         \
+            if (r < p.ne1) deq_##T((WB) + (ulong) r * p.row_bytes, k0 / 32, Ws + tid * 32);  \
+            else for (int j = 0; j < 32; ++j) Ws[tid * 32 + j] = 0.0f;                       \
+        }                                                                                    \
+        {                                                                                    \
+            const uint tt = tid / 4, off = (tid % 4) * 8;                                    \
+            if (t0 + tt < (NT)) {                                                            \
+                device const float * xs = XROW(t0 + tt) + k0 + off;                          \
+                for (int j = 0; j < 8; ++j) Xs[tt * 32 + off + j] = xs[j];                   \
+            } else {                                                                         \
+                for (int j = 0; j < 8; ++j) Xs[tt * 32 + off + j] = 0.0f;                    \
+            }                                                                                \
+        }                                                                                    \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        for (uint kk = 0; kk < 32; kk += 8) {                                                \
+            simdgroup_float8x8 a[2], b[2];                                                   \
+            for (int i = 0; i < 2; ++i) simdgroup_load(a[i], Xs + (st * 16 + i * 8) * 32 + kk, 32); \
+            for (int j = 0; j < 2; ++j) simdgroup_load(b[j], Ws + (sr * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true); \
+            for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]); \
+        }                                                                                    \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+    }                                                                                        \
+    for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j)                                  \
+        simdgroup_store(acc[i][j], Cs + (st * 16 + i * 8) * 32 + sr * 16 + j * 8, 32);       \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                         \
+    for (uint i = tid; i < 32 * 32; i += 128) {                                              \
+        const uint tt = i / 32, rr = i % 32;                                                 \
+        if (t0 + tt < (NT) && r0 + rr < p.ne1) YROW(t0 + tt)[r0 + rr] = Cs[i];               \
+    }
+
+#define MM_KERNEL(T)                                                                         \
+kernel void mm_##T(device const uchar * W [[buffer(0)]],                                     \
+                   device const float * x [[buffer(1)]],                                     \
+                   device float * y [[buffer(2)]],                                           \
+                   constant mm_params & p [[buffer(3)]],                                     \
+                   uint2 tg [[threadgroup_position_in_grid]],                                \
+                   uint tid [[thread_index_in_threadgroup]],                                 \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {                             \
+    const uint r0 = tg.x * 32, t0 = tg.y * 32;                                               \
+    MM_CORE(T, W, MM_XROW_D, MM_YROW_D, p.n_tok)                                             \
+}                                                                                            \
+kernel void mmid_##T(device const uchar * W [[buffer(0)]],                                   \
+                     device const float * x [[buffer(1)]],                                   \
+                     device float * y [[buffer(2)]],                                         \
+                     device const mm_entry * ent [[buffer(3)]],                              \
+                     device const uint * ids [[buffer(4)]],                                  \
+                     constant mm_params & p [[buffer(5)]],                                   \
+                     uint3 tg [[threadgroup_position_in_grid]],                              \
+                     uint tid [[thread_index_in_threadgroup]],                               \
+                     uint sg [[simdgroup_index_in_threadgroup]]) {                           \
+    const mm_entry e = ent[tg.z];                                                            \
+    const uint r0 = tg.x * 32, t0 = tg.y * 32;                                               \
+    if (t0 >= e.cnt) return;                                                                 \
+    device const uchar * WE = W + e.w_off;                                                   \
+    MM_CORE(T, WE, MM_XROW_I, MM_YROW_I, e.cnt)                                              \
+}
+
+#define MM_XROW_D(t) (x + (ulong) (t) * p.x_stride)
+#define MM_YROW_D(t) (y + (ulong) (t) * p.y_stride)
+#define MM_XROW_I(t) (x + (ulong) ids[e.p0 + (t)] * p.x_stride)
+#define MM_YROW_I(t) (y + (ulong) (e.p0 + (t)) * p.y_stride)
+
+MM_KERNEL(q8_0)
+MM_KERNEL(iq4_nl)
+MM_KERNEL(q4_K)
+MM_KERNEL(q6_K)
+MM_KERNEL(iq3_xxs)
+MM_KERNEL(iq3_s)
+MM_KERNEL(iq4_xs)
+MM_KERNEL(f32)
+MM_KERNEL(f16)
+MM_KERNEL(bf16)
+
+// ---------------------------------------------------------------------------------------------
+// Many-token versions. Activations are [T][per-token size]; the recurrent pieces step through the tokens in order.
+
+struct bnorm_params { uint n, groups, x_stride, y_stride, w_stride, has_w, l2, xt, yt; float eps; };
+
+// as rmsnorm_g, for groups vectors per token at x + t*xt + g*x_stride; grid (groups, T)
+kernel void rmsnorm_b(device const float * x [[buffer(0)]], device const float * w [[buffer(1)]],
+                      device float * y [[buffer(2)]], constant bnorm_params & p [[buffer(3)]],
+                      uint2 gt [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint2 ntg2 [[threads_per_threadgroup]]) {
+    const uint ntg = ntg2.x;
+    threadgroup float sh[32];
+    const uint g = gt.x, t = gt.y;
+    device const float * xg = x + t * p.xt + g * p.x_stride;
+    device float * yg = y + t * p.yt + g * p.y_stride;
+    float ss = 0;
+    for (uint i = tid; i < p.n; i += ntg) ss += xg[i] * xg[i];
+    ss = tg_sum(ss, sh, tid, ntg);
+    const float scale = p.l2 ? rsqrt(ss + p.eps) : rsqrt(ss / p.n + p.eps);
+    for (uint i = tid; i < p.n; i += ntg) yg[i] = xg[i] * scale * (p.has_w ? w[g * p.w_stride + i] : 1.0f);
+}
+
+struct bhc_params { uint n, hc, n_lo, lo_stride, T; };
+
+kernel void hc_act_b(device float * lo [[buffer(0)]], constant bhc_params & p [[buffer(1)]], uint2 it [[thread_position_in_grid]]) {
+    const uint i = it.x, t = it.y;
+    if (i >= p.n_lo + p.hc || t >= p.T) return;
+    device float * l = lo + t * p.lo_stride;
+    const float v = l[i] / float(p.hc);
+    l[i] = i < p.n_lo ? silu(v) : v;
+}
+
+kernel void hc_collapse_b(device const float * xn [[buffer(0)]], device const float * gate [[buffer(1)]],
+                          device float * mixed [[buffer(2)]], constant bhc_params & p [[buffer(3)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.T) return;
+    const uint t = i / p.n, e = i % p.n, hcd = p.n * p.hc;
+    float acc = 0;
+    for (uint s = 0; s < p.hc; ++s) acc += xn[t * hcd + s * p.n + e] * sigm(gate[t * hcd + s * p.n + e]);
+    mixed[i] = acc / float(p.hc);
+}
+
+kernel void hc_combine_b(device float * R [[buffer(0)]], device const float * out [[buffer(1)]],
+                         device const float * lo [[buffer(2)]], constant bhc_params & p [[buffer(3)]],
+                         uint i [[thread_position_in_grid]]) {
+    const uint hcd = p.n * p.hc;
+    if (i >= hcd * p.T) return;
+    const uint t = i / hcd, s = (i % hcd) / p.n, e = i % p.n;
+    R[i] += out[t * p.n + e] * 2.0f * sigm(lo[t * p.lo_stride + p.n_lo + s]);
+}
+
+struct bgdn_conv_params { uint C, K, Hv, T, qkv_stride, ba_stride; };
+
+// per channel, token by token: conv over [history | tokens], then the new tail becomes the history
+kernel void gdn_conv_b(device const float * qkv [[buffer(0)]], device float * hist [[buffer(1)]],
+                       device const float * w [[buffer(2)]], device float * out [[buffer(3)]],
+                       device const float * ba [[buffer(4)]], device const float * dt [[buffer(5)]],
+                       device const float * ssm_a [[buffer(6)]], device float * beta_g [[buffer(7)]],
+                       constant bgdn_conv_params & p [[buffer(8)]], uint c [[thread_position_in_grid]]) {
+    if (c < p.Hv) {
+        for (uint t = 0; t < p.T; ++t) {
+            device const float * b = ba + t * p.ba_stride;
+            beta_g[t * 2 * p.Hv + c] = sigm(b[c]);
+            const float a = b[p.Hv + c] + dt[c];
+            beta_g[t * 2 * p.Hv + p.Hv + c] = (a > 20.0f ? a : (a < -15.0f ? exp(a) : log(1.0f + exp(a)))) * ssm_a[c];
+        }
+    }
+    if (c >= p.C) return;
+    device const float * wc = w + c * p.K;
+    float h[8];
+    for (uint k = 0; k + 1 < p.K; ++k) h[k] = hist[k * p.C + c];
+    for (uint t = 0; t < p.T; ++t) {
+        const float xin = qkv[t * p.qkv_stride + c];
+        float acc = wc[p.K - 1] * xin;
+        for (uint k = 0; k + 1 < p.K; ++k) acc += wc[k] * h[k];
+        for (uint k = 0; k + 2 < p.K; ++k) h[k] = h[k + 1];
+        h[p.K - 2] = xin;
+        out[t * p.C + c] = silu(acc);
+    }
+    for (uint k = 0; k + 1 < p.K; ++k) hist[k * p.C + c] = h[k];
+}
+
+struct bgdn_step_params { uint S, Hk, Hv, T, C, key_dim, o_stride; float scale; };
+
+// one value head per threadgroup, tokens in order; q, k, v of token t are in conv[t]
+kernel void gdn_step_b(device const float * conv [[buffer(0)]], device const float * beta_g [[buffer(1)]],
+                       device float * state [[buffer(2)]], device float * o [[buffer(3)]],
+                       constant bgdn_step_params & p [[buffer(4)]],
+                       uint h [[threadgroup_position_in_grid]], uint j [[thread_position_in_threadgroup]]) {
+    threadgroup float qs[256], ks[256];
+    const uint S = p.S, hk = h % p.Hk;
+    device float * M = state + ((ulong) h * S + min(j, S - 1)) * S;
+    for (uint t = 0; t < p.T; ++t) {
+        device const float * ct = conv + (ulong) t * p.C;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = j; i < S; i += 128) { qs[i] = ct[hk * S + i]; ks[i] = ct[p.key_dim + hk * S + i]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (j >= S) continue;
+        const float beta = beta_g[t * 2 * p.Hv + h], decay = exp(beta_g[t * 2 * p.Hv + p.Hv + h]);
+        float d = 0;
+        for (uint i = 0; i < S; ++i) {
+            const float m = M[i] * decay;
+            M[i] = m;
+            d += m * ks[i];
+        }
+        const float delta = (ct[2 * p.key_dim + h * S + j] - d) * beta;
+        float acc = 0;
+        for (uint i = 0; i < S; ++i) {
+            const float m = M[i] + delta * ks[i];
+            M[i] = m;
+            acc += m * qs[i];
+        }
+        o[(ulong) t * p.o_stride + h * S + j] = acc * p.scale;
+    }
+}
+
+struct bmul_params { uint n, T, y_stride, z_stride; };
+
+kernel void mul_sigmoid_b(device float * y [[buffer(0)]], device const float * z [[buffer(1)]],
+                          constant bmul_params & p [[buffer(2)]], uint2 it [[thread_position_in_grid]]) {
+    if (it.x < p.n && it.y < p.T) y[it.y * p.y_stride + it.x] *= sigm(z[it.y * p.z_stride + it.x]);
+}
+
+struct battn_params { uint D, H, Hkv, rope_dim, pos0, T, n_ctx; float base, eps, scale; };
+
+// grid (H + Hkv, T): RMSNorm + RoPE of q heads (from [q | gate] pairs) and k heads; k and v go to the cache at pos0 + t
+kernel void attn_prep_b(device const float * qg [[buffer(0)]], device const float * kin [[buffer(1)]],
+                        device const float * vin [[buffer(2)]], device const float * q_norm [[buffer(3)]],
+                        device const float * k_norm [[buffer(4)]], device float * q [[buffer(5)]],
+                        device float * kc [[buffer(6)]], device float * vc [[buffer(7)]],
+                        constant battn_params & p [[buffer(8)]],
+                        uint2 gt [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
+                        uint2 ntg2 [[threads_per_threadgroup]]) {
+    const uint ntg = ntg2.x;
+    threadgroup float sh[32];
+    threadgroup float buf[512];
+    const uint g = gt.x, t = gt.y, pos = p.pos0 + t;
+    const bool is_q = g < p.H;
+    const uint h = is_q ? g : g - p.H;
+    device const float * src = is_q ? qg + (ulong) t * 2 * p.H * p.D + h * 2 * p.D : kin + (ulong) t * p.Hkv * p.D + h * p.D;
+    device const float * w = is_q ? q_norm : k_norm;
+
+    const float xi = i < p.D ? src[i] : 0.0f;
+    const float ss = tg_sum(xi * xi, sh, i, ntg);
+    const float scale = rsqrt(ss / p.D + p.eps);
+    if (i < p.D) buf[i] = xi * scale * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float r = i < p.D ? buf[i] : 0.0f;
+    const uint half_d = p.rope_dim / 2;
+    if (i < p.rope_dim) {
+        const uint pi = i % half_d;
+        const float theta = float(pos) * pow(p.base, -2.0f * float(pi) / float(p.rope_dim));
+        const float c = cos(theta), s = sin(theta);
+        const float x0 = buf[pi], x1 = buf[pi + half_d];
+        r = i < half_d ? x0 * c - x1 * s : x0 * s + x1 * c;
+    }
+    if (i >= p.D) return;
+    if (is_q) {
+        q[(ulong) t * p.H * p.D + h * p.D + i] = r;
+    } else {
+        const ulong row = (ulong) pos * p.Hkv * p.D + h * p.D;
+        kc[row + i] = r;
+        vc[row + i] = vin[(ulong) t * p.Hkv * p.D + h * p.D + i];
+    }
+}
+
+// causal attention for query head h of token t over cache cells [0, pos0 + t], any length.
+// 8 simdgroups take every 8th key with their own running softmax (lane holds 8 of the 256 dims), then merge.
+kernel void attn_b(device const float * q [[buffer(0)]], device const float * qg [[buffer(1)]],
+                   device const float * kc [[buffer(2)]], device const float * vc [[buffer(3)]],
+                   device float * o [[buffer(4)]], constant battn_params & p [[buffer(5)]],
+                   uint2 ht [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float ms[8], ls[8];
+    threadgroup float accs[8 * 256];
+    const uint h = ht.x, t = ht.y, D = p.D, hk = h / (p.H / p.Hkv), row = p.Hkv * D;
+    const uint n_kv = p.pos0 + t + 1, per = D / 32;     // values per lane (8 for D = 256)
+    float qv[8], acc[8];
+    device const float * qh = q + (ulong) t * p.H * D + h * D + lane * per;
+    for (uint j = 0; j < per; ++j) { qv[j] = qh[j] * p.scale; acc[j] = 0; }
+    float m = -INFINITY, l = 0;
+    for (uint c = sg; c < n_kv; c += 8) {
+        device const float * kt = kc + (ulong) c * row + hk * D + lane * per;
+        float d = 0;
+        for (uint j = 0; j < per; ++j) d += qv[j] * kt[j];
+        d = simd_sum(d);
+        const float mn = max(m, d), corr = exp(m - mn), e = exp(d - mn);
+        device const float * vt = vc + (ulong) c * row + hk * D + lane * per;
+        for (uint j = 0; j < per; ++j) acc[j] = acc[j] * corr + e * vt[j];
+        l = l * corr + e;
+        m = mn;
+    }
+    if (lane == 0) { ms[sg] = m; ls[sg] = l; }
+    for (uint j = 0; j < per; ++j) accs[sg * D + lane * per + j] = acc[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    float mx = -INFINITY;
+    for (uint s = 0; s < 8; ++s) mx = max(mx, ms[s]);
+    float lt = 0;
+    float out[8];
+    for (uint j = 0; j < per; ++j) out[j] = 0;
+    for (uint s = 0; s < 8; ++s) {
+        if (ls[s] == 0) continue;
+        const float f = exp(ms[s] - mx);
+        lt += ls[s] * f;
+        for (uint j = 0; j < per; ++j) out[j] += accs[s * D + lane * per + j] * f;
+    }
+    device const float * gate = qg + (ulong) t * 2 * p.H * D + h * 2 * D + D + lane * per;
+    device float * oh = o + (ulong) t * p.H * D + h * D + lane * per;
+    for (uint j = 0; j < per; ++j) oh[j] = out[j] / lt * sigm(gate[j]);
+}
+
+struct bmoe_params { uint n, n_used, T; };
+
+// out[t][e] = sum_k w[t][k] * D[pair[t][k]][e] + sigmoid(shl[t]) * Ds[t][e]
+kernel void moe_combine_b(device const float * Dp [[buffer(0)]], device const float * Ds [[buffer(1)]],
+                          device const float * w [[buffer(2)]], device const uint * pair [[buffer(3)]],
+                          device const float * shl [[buffer(4)]], device float * out [[buffer(5)]],
+                          constant bmoe_params & p [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.T) return;
+    const uint t = i / p.n, e = i % p.n;
+    float acc = 0;
+    for (uint k = 0; k < p.n_used; ++k) acc += w[t * p.n_used + k] * Dp[(ulong) pair[t * p.n_used + k] * p.n + e];
+    out[i] = acc + sigm(shl[t]) * Ds[(ulong) t * p.n + e];
+}
+
+// engram gate per (stream, token)
+kernel void ple_gate_b(device const float * key [[buffer(0)]], device const float * query [[buffer(1)]],
+                       device float * gate [[buffer(2)]], constant bhc_params & p [[buffer(3)]],
+                       uint2 st [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint2 ntg2 [[threads_per_threadgroup]]) {
+    const uint ntg = ntg2.x;
+    threadgroup float sh[32];
+    const uint s = st.x, t = st.y, hcd = p.n * p.hc;
+    float d = 0;
+    for (uint e = tid; e < p.n; e += ntg) d += key[t * hcd + s * p.n + e] * query[t * hcd + s * p.n + e];
+    d = tg_sum(d, sh, tid, ntg) / sqrt(float(p.n));
+    const float mag = sqrt(max(abs(d), 1e-6f));
+    if (tid == 0) gate[t * p.hc + s] = sigm(d > 0 ? mag : (d < 0 ? -mag : 0.0f));
+}
+
+struct bple_params { uint n, hc, K, NG, T; float eps; };
+
+// engram output, token by token per stream (the conv history runs through the tokens in order)
+kernel void ple_apply_b(device const float * value [[buffer(0)]], device const float * gate [[buffer(1)]],
+                        device const float * w_norm [[buffer(2)]], device const half * conv_w [[buffer(3)]],
+                        device float * hist [[buffer(4)]], device float * R [[buffer(5)]],
+                        constant bple_params & p [[buffer(6)]],
+                        uint s [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                        uint ntg [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    const uint hcd = p.n * p.hc, n_hist = (p.K - 1) * p.NG;
+    for (uint t = 0; t < p.T; ++t) {
+        const float gs = gate[t * p.hc + s];
+        device const float * val = value + (ulong) t * p.n;
+        float ss = 0;
+        for (uint e = tid; e < p.n; e += ntg) { const float v = val[e] * gs; ss += v * v; }
+        ss = tg_sum(ss, sh, tid, ntg);
+        const float scale = rsqrt(ss / p.n + p.eps);
+        for (uint e = tid; e < p.n; e += ntg) {
+            const uint c = s * p.n + e;
+            const float gated = val[e] * gs;
+            const float normed = gated * scale * w_norm[c];
+            device const half * wc = conv_w + c * p.K;
+            float acc = float(wc[p.K - 1]) * normed;
+            for (uint k = 0; k + 1 < p.K; ++k) acc += float(wc[k]) * hist[(n_hist - (p.K - 1 - k) * p.NG) * hcd + c];
+            for (uint i = 0; i + 1 < n_hist; ++i) hist[i * hcd + c] = hist[(i + 1) * hcd + c];
+            hist[(n_hist - 1) * hcd + c] = normed;
+            R[(ulong) t * hcd + c] += gated + silu(acc);
+        }
+    }
+}
+# Qwen 4 35B-A3B (`qwen4exp`): what the engine must compute
+
+Reference: llama.cpp `src/models/qwen4exp.cpp` (commit 882b189). Sizes come from the GGUF metadata (`./q4m info`).
+
+## Per-token data flow
+
+```
+tok -> token_embd -> residual R = hc copies of the embedding   [n_embd, hc]
+for each of 40 trunk layers:
+    if PLE layer:   R = PLE(R)                                    (engram, one layer)
+    mix, inj = HC_MIX(R, hc_attn_*)                               [n_embd]
+    out = (layer is linear) ? GDN(mix) : GATED_ATTN(mix)
+    R  += out * 2*sigmoid(inj)  (per stream)
+    mix, inj = HC_MIX(R, hc_ffn_*)
+    out = MOE(mix) + sigmoid(w_sh . mix) * SHARED_FFN(mix)
+    R  += out * 2*sigmoid(inj)
+h = HC_MIX(R, hc_head_*)  (this is the output norm)
+logits = output . h
+```
+
+## Blocks
+
+- HC_MIX(x): grouped RMSNorm per stream times gamma `[n_embd, hc]` (already 1+w), flatten to `hc*n_embd`;
+  `lo = silu(down . xn / hc)`, `inject = inject_w . xn / hc` (down and inject may be one merged matrix);
+  `gate = up . lo`; `mixed = mean over streams of xn * sigmoid(gate)`.
+- GATED_ATTN (every 4th layer): `wq` gives `[q | gate]` interleaved per head; per-head RMSNorm on q and k;
+  IMRoPE (sections from `rope.dimension_sections`); GQA softmax attention; `out = wo . (attn * sigmoid(gate))`.
+  QSA sparse selection only matters once the context exceeds `indexer_top_k` tokens. Below that it is plain attention,
+  so the indexer can be skipped for short chats.
+- GDN (gated delta net, 3 of 4 layers): `qkvz` projection, causal conv1d (kernel `ssm_d_conv`) + silu on qkv,
+  L2-norm q and k, `beta = sigmoid(b)`, `g = softplus(a + dt_bias) * ssm_a`, delta-rule state update per value head,
+  output RMSNorm times `sigmoid(z)` (Qwen 4 uses sigmoid here, Qwen 3.5 used silu), then `ssm_out`.
+- MOE: softmax router over `n_expert`, top `n_expert_used`, SwiGLU experts, plus one gated shared expert.
+- PLE / engram: per token, hash the last n tokens (n = 2..ngram_size) with xor of `tok * multiplier`, pick rows
+  `hash % vocab[h] + offset[h]` from `per_layer_token_embd` (the 11.5 GB table, only these rows are read).
+  `key = ple_key . emb`, `value = ple_value . emb`; gate per stream = sigmoid(signed sqrt(<norm(key), norm(R)> / sqrt(n_embd)));
+  then a dilated depthwise causal conv (dilation = ngram_size) over the normed gated value, silu, and
+  `R += gated + conv`. EOS resets the n-gram window.
+
+## State kept between tokens
+
+- KV cache for the 10 full-attention layers.
+- GDN: conv history (`ssm_d_conv - 1` columns) + the recurrent state matrix, per linear layer.
+- PLE: conv history of `(kernel - 1) * ngram_size` steps, plus the last `ngram_size - 1` tokens.
+
+## Plan
+
+1. Done: reference CPU forward pass (`src/forward.c`), within rounding noise of llama.cpp at every layer
+   (`q4m ref`), 1.4 tok/s.
+2. Done: Metal matvec kernels for every type in the file (`src/kernels.metal`, `q4m mvtest`), 75-130 GB/s.
+3. Next: the whole token on the GPU in one command buffer. Remaining kernels: grouped RMSNorm, HC mix/combine,
+   GDN conv + delta step, RoPE + attention, router softmax/top-8 (expert ids stay on the GPU), SwiGLU, PLE.
+   The CPU only hashes the engram rows (16 x 72 bytes) and samples the next token.
+4. Memory: never bind the 14 GB expert tensors to the GPU (Metal would make them all resident, which is how
+   llama.cpp runs out of memory). Dense weights (~3 GB) live in GPU buffers; experts go through a fixed-size slot
+   cache (1.4 MB per expert) filled from the SSD with pread, with the router's choice known one layer ahead.

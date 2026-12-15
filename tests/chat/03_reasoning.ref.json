@@ -1,0 +1,1 @@
+{"prompt":"<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\n<think>thinking about it</think>A1<|im_end|>\n<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n<think>"}

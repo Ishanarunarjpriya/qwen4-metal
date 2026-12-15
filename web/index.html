@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>q4m - Qwen4-35B-A3B</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    background: #14161a; color: #e6e6e6;
+    font: 15px/1.55 ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px; padding: 10px 16px 10px 100px;
+    border-bottom: 1px solid #2a2e35; background: #1a1d22;
+  }
+  header h1 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: .02em; }
+  header .model { color: #8b93a1; font-size: 12px; }
+  header .spacer { flex: 1; }
+  header label { font-size: 12px; color: #b6bcc7; display: flex; align-items: center; gap: 6px; }
+  button {
+    background: #2b3138; color: #e6e6e6; border: 1px solid #3a4149; border-radius: 8px;
+    padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  button:hover { background: #343b44; }
+  button:disabled { opacity: .45; cursor: default; }
+  #log { flex: 1; overflow-y: auto; padding: 18px 16px 8px; }
+  .msg { max-width: 780px; margin: 0 auto 18px; display: flex; gap: 12px; }
+  .who {
+    flex: none; width: 62px; text-align: right; font-size: 11px; letter-spacing: .08em;
+    color: #7c8492; padding-top: 4px; text-transform: uppercase;
+  }
+  .body { flex: 1; min-width: 0; }
+  .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .thinking {
+    border-left: 2px solid #3a4149; padding: 2px 0 2px 10px; margin: 0 0 8px;
+    color: #8b93a1; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .tool { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; color: #9fc3ff; }
+  .msg.user .text { color: #dfe6f2; }
+  .cursor::after { content: "▌"; color: #7c8492; animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  footer { border-top: 1px solid #2a2e35; background: #1a1d22; padding: 12px 16px 14px; }
+  form { max-width: 780px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
+  textarea {
+    flex: 1; resize: none; min-height: 48px; max-height: 190px; padding: 11px 12px;
+    background: #101215; color: #e6e6e6; border: 1px solid #333a43; border-radius: 10px;
+    font: inherit; line-height: 1.45;
+  }
+  textarea:focus { outline: none; border-color: #4a7dff; }
+  .status { max-width: 780px; margin: 6px auto 0; font-size: 12px; color: #7c8492; height: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>q4m</h1>
+  <span class="model">Qwen4-35B-A3B</span>
+  <span class="spacer"></span>
+  <label><input type="checkbox" id="think"> thinking</label>
+  <button id="clear" type="button">New chat</button>
+</header>
+
+<div id="log"></div>
+
+<footer>
+  <form id="form">
+    <textarea id="input" placeholder="Write a message. Enter sends, Shift+Enter makes a new line." rows="1"></textarea>
+    <button id="send" type="submit">Send</button>
+    <button id="stop" type="button" disabled>Stop</button>
+  </form>
+  <div class="status" id="status"></div>
+</footer>
+
+<script>
+"use strict";
+
+const log = document.getElementById("log");
+const form = document.getElementById("form");
+const input = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+const stopBtn = document.getElementById("stop");
+const clearBtn = document.getElementById("clear");
+const thinkBox = document.getElementById("think");
+const statusEl = document.getElementById("status");
+
+let history = [];     // [{role, content}]
+let busy = false;
+let abort = null;
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function addMessage(role, who) {
+  const msg = el("div", "msg " + role);
+  msg.appendChild(el("div", "who", who));
+  const body = el("div", "body");
+  const think = el("div", "thinking");
+  think.style.display = "none";
+  const text = el("div", "text");
+  body.appendChild(think);
+  body.appendChild(text);
+  msg.appendChild(body);
+  log.appendChild(msg);
+  log.scrollTop = log.scrollHeight;
+  return { msg, think, text };
+}
+
+function atBottom() {
+  return log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+}
+
+function grow() {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 190) + "px";
+}
+
+input.addEventListener("input", grow);
+clearBtn.addEventListener("click", () => {
+  if (busy) return;
+  history = [];
+  log.textContent = "";
+  statusEl.textContent = "";
+  input.focus();
+});
+
+async function send(text) {
+  busy = true;
+  sendBtn.disabled = true;
+  stopBtn.disabled = false;
+  abort = new AbortController();
+  statusEl.textContent = "reading the prompt and generating...";
+
+  const view = addMessage("assistant", "Qwen");
+  let reason = "";
+  let content = "";
+  let thinkShown = false;
+  const started = performance.now();
+  let tokens = 0;
+
+  const paint = () => {
+    view.text.textContent = content;
+    if (reason) {
+      thinkShown = true;
+      view.think.style.display = "";
+      view.think.textContent = reason;
+    } else if (thinkShown) {
+      view.think.style.display = "none";
+    }
+    view.text.classList.add("cursor");
+  };
+  paint();
+
+  try {
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: abort.signal,
+      body: JSON.stringify({
+        messages: history,
+        stream: true,
+        temperature: 0.7,
+        top_p: 0.95,
+        max_tokens: 2048,
+        chat_template_kwargs: { enable_thinking: thinkBox.checked },
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.text();
+      throw new Error(res.status + ": " + err);
+    }
+
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let cut;
+      while ((cut = buf.indexOf("\n\n")) >= 0) {
+        const event = buf.slice(0, cut);
+        buf = buf.slice(cut + 2);
+        for (const line of event.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          const data = line.slice(6).trim();
+          if (data === "[DONE]") continue;
+          let j;
+          try { j = JSON.parse(data); } catch { continue; }
+          const ch = j.choices && j.choices[0];
+          if (!ch) continue;
+          const d = ch.delta || {};
+          if (d.reasoning_content) { reason += d.reasoning_content; paint(); }
+          if (d.content) { content += d.content; paint(); }
+          if (d.tool_calls) {
+            for (const c of d.tool_calls) {
+              const name = (c.function && c.function.name) || "tool";
+              content += "\n[tool call] " + name + "\n" + ((c.function && c.function.arguments) || "") + "\n";
+            }
+            paint();
+          }
+          if (ch.finish_reason) {
+            const secs = (performance.now() - started) / 1000;
+            statusEl.textContent = "done in " + secs.toFixed(1) + " s" +
+              (ch.finish_reason !== "stop" ? " (" + ch.finish_reason + ")" : "");
+          }
+        }
+      }
+      if (atBottom()) log.scrollTop = log.scrollHeight;
+    }
+  } catch (e) {
+    if (e.name === "AbortError") {
+      statusEl.textContent = "stopped";
+    } else {
+      statusEl.textContent = "error: " + e.message;
+      content += content ? "\n\n[error: " + e.message + "]" : "[error: " + e.message + "]";
+    }
+  } finally {
+    view.text.classList.remove("cursor");
+    view.text.textContent = content;
+    if (!content && !reason) view.text.textContent = busy && statusEl.textContent === "stopped" ? "(stopped)" : "(no text)";
+    busy = false;
+    sendBtn.disabled = false;
+    stopBtn.disabled = true;
+    abort = null;
+    if (content) history.push({ role: "assistant", content });
+    log.scrollTop = log.scrollHeight;
+    input.focus();
+  }
+}
+
+form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (busy) return;
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  grow();
+  addMessage("user", "You").text.textContent = text;
+  history.push({ role: "user", content: text });
+  send(text);
+});
+
+stopBtn.addEventListener("click", () => { if (abort) abort.abort(); });
+
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    form.requestSubmit();
+  }
+});
+
+input.focus();
+</script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are terse."
+  },
+  {
+   "role": "user",
+   "content": "Hi"
+  },
+  {
+   "role": "assistant",
+   "content": "Hello."
+  },
+  {
+   "role": "user",
+   "content": "What's 2+2?\nThanks"
+  }
+ ]
+}

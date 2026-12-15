@@ -1,0 +1,5 @@
+token 760 'The' done (6.2s cpu)
+token 6511 ' capital' done (4.9s cpu)
+token 314 ' of' done (4.8s cpu)
+token 9338 ' France' done (4.8s cpu)
+token 369 ' is' done (4.8s cpu)

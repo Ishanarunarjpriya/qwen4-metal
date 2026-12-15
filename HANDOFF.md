@@ -17,7 +17,9 @@ then says nothing about what the tokens after the prompt need. `cache_reorder` (
 when a chunk had T >= 64; `Q4M_NO_LRU_RESET=1` turns it off) keeps the same slots and renumbers `last_use`: experts
 that more tokens of the last big chunk routed stay longest, the rest keep their old order. `use_score` per slot is
 set in `b_route` (cleared to 1 when a slot is reused). `longgen` now prints generation misses and ms/token, and
-`Q4M_LG_TOK=1` prints misses and ms for each token.
+`Q4M_LG_TOK=1` prints misses and ms for each token. `Q4M_LAYER_LOG=1` on `gpugen` prints, per layer per token,
+the CPU's event-wait time, routing time (including synchronous miss loads) and miss count, accumulated in
+`gpu_stats.lay_*` during one-token passes.
 
 16000 tokens of `ref_64k`, then 60 tokens, `Q4M_KVQ8=1`, two runs each (misses are identical run to run):
 - default budget 11.3 GB (4837 slots): 1802 -> 1549 misses (-14%); 51.8/50.8 -> 52.7/49.2 ms/token (inside noise).

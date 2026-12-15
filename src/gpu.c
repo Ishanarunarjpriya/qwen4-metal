@@ -1172,9 +1172,14 @@ void gpu_forward(gpu_ctx * g, int tok, float * logits, capture_fn cap, void * ca
     const bool nostop = getenv("Q4M_NOSTOP_TIMING") != NULL && g->pos > 0;
     if (nostop) mtl_event_signal(ev0 + 2 * hp->n_layer);
     for (int il = 0; il < hp->n_layer && !nostop; ++il) {
+        const double tw0 = now_s();
         mtl_event_wait(ev0 + 2 * il + 1);
         const double t1 = now_s();
+        const uint64_t miss0 = g->st.misses;
         route(g, il);
+        g->st.lay_wait[il] += (t1 - tw0) * 1e3;
+        g->st.lay_route[il] += (now_s() - t1) * 1e3;
+        g->st.lay_miss[il] += g->st.misses - miss0;
         if (do_prefetch) memcpy(x_prev, act + g->a.mixed, n * sizeof(float));
         t_cpu += now_s() - t1;
         mtl_event_signal(ev0 + 2 * il + 2);
@@ -1184,6 +1189,7 @@ void gpu_forward(gpu_ctx * g, int tok, float * logits, capture_fn cap, void * ca
             t_cpu += now_s() - t2;
         }
     }
+    if (!nostop) g->st.lay_tok++;
     g->st.t_gpu_busy += mtl_end();
     g->st.t_gpu_wait += now_s() - t0 - t_cpu;
     g->ev = ev0 + 2 * hp->n_layer;

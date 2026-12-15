@@ -467,6 +467,13 @@ static int cmd_gpugen(const char * path, int n_gen, int n_tok, char ** ids) {
     printf("per token: %.1f ms wall, %.1f ms GPU executing, %.1f ms CPU waiting on GPU, %.0f dispatches\n",
            1e3 * sec / (n_done ? n_done : 1), 1e3 * (s1.t_gpu_busy - s0.t_gpu_busy) / (n_done ? n_done : 1),
            1e3 * (s1.t_gpu_wait - s0.t_gpu_wait) / (n_done ? n_done : 1), (double) (s1.dispatches - s0.dispatches) / (n_done ? n_done : 1));
+    if (getenv("Q4M_LAYER_LOG") && s1.lay_tok > s0.lay_tok) {
+        const uint64_t nt = s1.lay_tok - s0.lay_tok;
+        printf("per layer per token (over %llu tokens): wait ms, route ms, misses\n", (unsigned long long) nt);
+        for (int il = 0; il < m.hp.n_layer; ++il)
+            printf("  L%-3d %.3f %.3f %.2f\n", il, (s1.lay_wait[il] - s0.lay_wait[il]) / nt,
+                   (s1.lay_route[il] - s0.lay_route[il]) / nt, (double) (s1.lay_miss[il] - s0.lay_miss[il]) / nt);
+    }
     if (getenv("Q4M_PROF")) {
         extern const char gpu_prof_cats[];
         const double * pt = mtl_prof_times();

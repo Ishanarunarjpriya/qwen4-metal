@@ -20,6 +20,10 @@ typedef struct {
     double   t_pf_wait;    // seconds routing waited for background guess-ahead loads to finish
     double   cache_gb, dense_gb;
     int      n_slots;
+    // per-layer decode pauses (one-token passes; printed by gpugen under Q4M_LAYER_LOG=1)
+    uint64_t lay_miss[48];
+    double   lay_wait[48], lay_route[48];   // ms: CPU waiting on the layer's event, and routing (+miss loads) after it
+    uint64_t lay_tok;                      // one-token passes these were timed over
 } gpu_stats;
 
 // Default memory budget in GB (dense weights + context + expert cache), from the Mac's memory: all but ~8.05 GB

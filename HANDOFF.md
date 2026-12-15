@@ -344,6 +344,11 @@ through the shared event: 50 µs to 2 ms, typically 100–200 µs, so the 40 pau
 **Drafting is on by default in `serve` (2026-12-12).** Q4M_SPEC=0 turns it off; Q4M_DRAFT (default 2) drafts at
 most, Q4M_DRAFT_P (default 0.8) is how sure the MTP layer must be to add a draft. specbench, same conditions,
 200 tokens: prose 29.1 -> 31.7 tok/s, code 25.3 -> 28.7 (3 drafts or a lower bar cost more than they gained).
+  Re-swept 2026-12-15 (`specbench`, code text, 1000 prompt + 160 tokens): at the default budget draft 2 @ p=0.8
+  gives 30.9 tok/s against 26.6 for draft 1 and ~24 plain, drafts kept 83/84; thresholds 0.6 and 0.8 never bind
+  on code (identical rounds and misses — the MTP layer is essentially always above 0.8 there). At a deliberately
+  small 4 GB cache the order inverts (draft 1: 24.4, draft 2: 21.6) because check batches multiply misses
+  (55 -> 122 -> 159 a round for drafts 1/2/3), so tune at the cache size serve actually runs.
 What made checking drafts cheap enough:
 - Few-token passes (T <= 8, GPU_EVBATCH_MAX) are queued in one command buffer with event pauses
   (forward_chunk_ev), sized for T*8 experts; unused entries have cnt 0 and return at once. Q4M_NO_EVBATCH=1 for

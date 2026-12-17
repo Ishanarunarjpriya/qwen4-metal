@@ -1981,7 +1981,19 @@ void gpu_forward_verify(gpu_ctx * g, const int * toks, int n_tok, float * logits
 bool gpu_verify_keep(gpu_ctx * g, int k) {
     if (k >= g->vT) return true;
     const int r = k - 1;
-    if (k < 1 || r >= g->rs_rows) return false;
+    if (k < 1 || !g->rs_rows) return false;
+    if (r >= g->rs_rows) {
+        // past the kept row states: back to the last one, then read the kept rows after it again (a copy draft that
+        // was right for a while). The MTP layer's put-off catch-up of the rows before goes first.
+        const int base = g->rs_rows, vT = g->vT;
+        int toks[GPU_VERIFY_ROWS];
+        for (int t = 0; t < vT && t < GPU_VERIFY_ROWS; ++t) toks[t] = g->vtoks[t];
+        if (!gpu_verify_keep(g, base)) return false;
+        mtp_flush(g);
+        gpu_forward_batch(g, toks + base, k - base, NULL);
+        g->vT = k;
+        return true;
+    }
     const hparams * hp = &g->m->hp;
     const uint32_t hcd = hp->hc * hp->n_embd;
     mtl_begin();

@@ -45,11 +45,12 @@ void      gpu_forward_batch(gpu_ctx * g, const int * toks, int n_tok, float * lo
 
 // the same for up to 8 tokens, also writing the logits and the hc-wide residual of every row: this is how draft
 // tokens are checked, one row per draft
-#define GPU_VERIFY_ROWS 8
-#define GPU_SPEC_MAX_DRAFT 3   // drafts per check that gpu_verify_keep can take back
+#define GPU_VERIFY_ROWS 24     // long enough for copy drafts (server: drafts looked up earlier in the sequence)
+#define GPU_SPEC_MAX_DRAFT 3   // drafts per check whose recurrent state is kept; gpu_verify_keep re-reads past that
 void      gpu_forward_verify(gpu_ctx * g, const int * toks, int n_tok, float * logits_rows, float * h_rows);
-// keep the first k rows of the last check (1 <= k <= GPU_SPEC_MAX_DRAFT, or all of them): the state goes back to just
-// after row k - 1 without reading anything again. Needs drafting on (gpu_set_mtp).
+// keep the first k rows of the last check: the state goes back to just after row k - 1. Up to GPU_SPEC_MAX_DRAFT rows
+// (or all of them) without reading anything again; more by going back to row GPU_SPEC_MAX_DRAFT - 1 and reading the
+// rest of the kept rows again in one pass. Needs drafting on (gpu_set_mtp).
 bool      gpu_verify_keep(gpu_ctx * g, int k);
 
 // MTP draft: gpu_mtp_start seeds the chain with the trunk residual of the token just read; each gpu_mtp_step reads

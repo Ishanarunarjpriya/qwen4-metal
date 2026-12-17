@@ -806,6 +806,25 @@ static void pc_init_dir(srv * s) {
     pc_load_dir(s);
 }
 
+// copy drafting: when the last ng tokens (the ng-1 read last and tok, chosen next) appeared earlier in the sequence,
+// what followed them there is a likely continuation (code being edited, a file or tool output quoted back). Takes the
+// occurrence with the longest match (up to 32 tokens back), the most recent on a tie; writes up to cap tokens that
+// followed it and returns how many.
+static int lookup_draft(const int * seq, int n_seq, int tok, int ng, int cap, int * out) {
+    if (n_seq < ng || cap <= 0) return 0;
+    int best = -1, best_len = 0;
+    for (int j = n_seq - 2; j >= ng - 1; --j) {   // j: where tok matched; seq[j + 1] must exist
+        if (seq[j] != tok) continue;
+        int len = 1;
+        while (len < 32 && j - len >= 0 && seq[j - len] == seq[n_seq - len]) len++;
+        if (len >= ng && len > best_len) { best = j; best_len = len; }
+    }
+    if (best < 0) return 0;
+    int n = 0;
+    for (int i = best + 1; i < n_seq && n < cap; ++i) out[n++] = seq[i];
+    return n;
+}
+
 static void handle_chat(srv * s, int fd, const js_value * req) {
     const js_value * messages = js_get(req, "messages");
     if (!messages || messages->type != JS_ARR) { send_error(fd, 400, "messages must be an array"); return; }
@@ -971,6 +990,15 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
     const float min_p = getenv("Q4M_DRAFT_P") ? (float) atof(getenv("Q4M_DRAFT_P")) : 0.8f;
     if (n_draft < 1) n_draft = 1;
     if (n_draft > GPU_SPEC_MAX_DRAFT) n_draft = GPU_SPEC_MAX_DRAFT;
+    // copy drafting (Q4M_LOOKUP=0 turns it off): a match of Q4M_LOOKUP_NGRAM tokens (default 4) earlier in the
+    // sequence drafts up to Q4M_LOOKUP_MAX tokens (default 16) in place of the MTP layer's 1-2; the length adapts,
+    // doubling after a draft kept whole and dropping to what was kept after a miss
+    const bool lk_on = spec && !(getenv("Q4M_LOOKUP") && !strcmp(getenv("Q4M_LOOKUP"), "0"));
+    const int lk_ng = getenv("Q4M_LOOKUP_NGRAM") ? atoi(getenv("Q4M_LOOKUP_NGRAM")) : 4;
+    int lk_max = getenv("Q4M_LOOKUP_MAX") ? atoi(getenv("Q4M_LOOKUP_MAX")) : 16;
+    if (lk_max > GPU_VERIFY_ROWS - 1) lk_max = GPU_VERIFY_ROWS - 1;
+    int lk_cap = lk_max, lk_rounds = 0, lk_drafted = 0, lk_kept = 0;
+    const int max_draft = lk_on && lk_max > n_draft ? lk_max : n_draft;
     float * rows = spec ? malloc((size_t) GPU_VERIFY_ROWS * NVv * sizeof(float)) : NULL;
     int q[GPU_VERIFY_ROWS], qh = 0, qn = 0, round_acc = 0, q_out = 0;
     bool from_q = false;
@@ -987,9 +1015,9 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
         n_gen++;
         if (from_q) q_out++;
         if (r.stop_hit) { finish = "stop"; break; }
-        if (gpu_pos(s->g) + 1 + n_draft > s->n_ctx) { finish = "length"; break; }
-        if (n_seq + 16 > seq_cap) {
-            while (n_seq + 16 > seq_cap) seq_cap = seq_cap ? 2 * seq_cap : 1024;
+        if (gpu_pos(s->g) + 1 + max_draft > s->n_ctx) { finish = "length"; break; }
+        if (n_seq + GPU_VERIFY_ROWS + 8 > seq_cap) {
+            while (n_seq + GPU_VERIFY_ROWS + 8 > seq_cap) seq_cap = seq_cap ? 2 * seq_cap : 1024;
             seq = realloc(seq, (size_t) seq_cap * sizeof(int));
         }
 
@@ -1003,14 +1031,29 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
         }
 
         // tok was chosen but not read yet: draft from it, then check [tok, drafts] in one pass
-        int draft[GPU_SPEC_MAX_DRAFT], nd = 0;
+        int draft[GPU_VERIFY_ROWS], nd = 0;
         const int P = gpu_pos(s->g);
+        bool lk = false;
+        int lkd[GPU_VERIFY_ROWS], lkn = 0;
+        if (lk_on) {
+            seq[n_seq] = tok;   // room was made above; not counted yet
+            lkn = lookup_draft(seq, n_seq, tok, lk_ng, lk_cap, lkd);
+            if (lkn < 3) lkn = 0;   // shorter: the MTP layer does as well
+        }
+        // the MTP layer's first guess always; a copy draft is used only when it starts with that guess (where the text
+        // stops repeating, the two usually disagree, and a long wrong draft costs more than the MTP's short one)
         gpu_mtp_start(s->g);
         int chain = tok;
         while (nd < n_draft) {
             gpu_mtp_step(s->g, chain, P + nd);
             float pr;
             chain = gpu_top_prob(gpu_mtp_logits(s->g), NVv, &pr);
+            if (nd == 0 && lkn && chain == lkd[0]) {
+                lk = true;
+                for (int i = 0; i < lkn; ++i) draft[i] = lkd[i];
+                nd = lkn;
+                break;
+            }
             if (pr < min_p) break;   // unsure: check what there is (possibly just tok)
             draft[nd++] = chain;
             if (chain == s->id_eos || chain == s->id_im_end) break;
@@ -1031,6 +1074,10 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
         for (int i = 0; i <= acc; ++i) seq[n_seq++] = batch[i];
         n_drafted += nd;
         n_kept += acc;
+        if (lk) {
+            lk_rounds++; lk_drafted += nd; lk_kept += acc;
+            lk_cap = acc == nd ? (2 * lk_cap < lk_max ? 2 * lk_cap : lk_max) : (acc + 2 > 4 ? acc + 2 : 4);
+        }
         if (getenv("Q4M_DEBUG_SPEC")) fprintf(stderr, "q4m: drafted %d, kept %d\n", nd, acc);
         qh = qn = 0;
         for (int i = 0; i < acc; ++i) q[qn++] = draft[i];
@@ -1051,6 +1098,7 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
         }
     }
     if (spec && n_drafted) fprintf(stderr, "q4m: drafts kept %d of %d (%.0f%%)\n", n_kept, n_drafted, 100.0 * n_kept / n_drafted);
+    if (lk_rounds) fprintf(stderr, "q4m: copy drafts: %d rounds, kept %d of %d tokens\n", lk_rounds, lk_kept, lk_drafted);
     free(rows);
     reply_rest(&r);
 

@@ -1,3 +1,21 @@
+## Copy drafting (2026-12-16): code edits 22% faster, same output
+
+When the last 4 tokens (`Q4M_LOOKUP_NGRAM`) appeared earlier in the sequence, what followed them there is drafted
+(up to `Q4M_LOOKUP_MAX`, default 16; doubling after a draft kept whole, back to what was kept after a miss), but
+only when the MTP layer's first guess is the draft's first token; otherwise the MTP drafts as before. Rows went from
+8 to 24 (`GPU_VERIFY_ROWS`); `gpu_verify_keep` past the 3 kept row states goes back to row 2 and reads the kept rows
+after it again. `Q4M_LOOKUP=0` turns it off. Served build (GSQ-RCO, `Q4M_KVQ8=1`), greedy, second (warm) run of two:
+
+| reply | off | on |
+|---|---|---|
+| rewrite 130 lines of C with comments added (1561 tokens) | 54.4 s | 42.5 s |
+| explain that code, quoting it (700) | 31.7 s | 29.2 s |
+| 300-word story (450) | 16.8 s | 16.2 s |
+
+All three replies byte-identical to off. Without the MTP-agreement check the explanation was 14% slower (long wrong
+drafts). A 2-token match was faster still on code (38.3 s) but changed one story word (verify row counts change the
+rounding at near-ties). Runs of the same request vary by up to 30% (the first run in a fresh server is slower).
+
 ## Q8_0 indexer keys (2026-12-15): +48 expert slots, same output
 
 `idx_raw` (the sparse-attention indexer's raw keys, f16 [n_ctx][128] per attention layer) now uses the same

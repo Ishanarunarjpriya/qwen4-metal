@@ -19,6 +19,8 @@
 #include "chat.h"
 #include "json.h"
 #include "server.h"
+#include "dflash.h"
+#include "spec_budget.h"
 
 #include <math.h>
 #include <dispatch/dispatch.h>
@@ -550,6 +552,38 @@ static int cmd_qcheck(const char * path) {
     return fails ? 1 : 0;
 }
 
+// mvbench MODEL TENSOR: GPU time of one weight matrix times 1..8 token rows (few-token kernel) and 1 row (one-token kernel)
+static int cmd_mvbench(const char * path, const char * name) {
+    gguf_model g;
+    if (!gguf_open(&g, path)) return 1;
+    mtl_info mi;
+    if (!mtl_init(&mi)) return 1;
+    const gguf_tensor * w = gguf_find_tensor(&g, name);
+    if (!w) { fprintf(stderr, "no tensor %s\n", name); return 1; }
+    const uint32_t ne0 = (uint32_t) w->ne[0], ne1 = (uint32_t) w->ne[1];
+    const uint64_t rb = gtype_row_bytes(w->type, ne0);
+    mtl_buf * W = mtl_alloc(w->nbytes);
+    memcpy(mtl_contents(W), w->data, w->nbytes);
+    mtl_buf * x = mtl_alloc((size_t) 8 * ne0 * 4), * y = mtl_alloc((size_t) 8 * ne1 * 4);
+    float * xv = mtl_contents(x);
+    for (size_t i = 0; i < (size_t) 8 * ne0; ++i) xv[i] = (float) ((i * 2654435761u) % 1000) / 1000.0f - 0.5f;
+    printf("%s: %s [%u x %u], %.1f MB\n", name, gtype_name(w->type), ne0, ne1, w->nbytes / 1e6);
+    for (int T = 0; T <= 8; ++T) {   // T = 0: the one-token kernel
+        double best = 1e9;
+        for (int r = 0; r < 12; ++r) {
+            mtl_begin();
+            const bool ok = T == 0 ? mtl_matvec(w->type, W, 0, rb, ne0, ne1, x, 0, y, 0)
+                                   : mtl_matmul(w->type, W, 0, rb, ne0, ne1, x, 0, ne0, y, 0, ne1, (uint32_t) T);
+            const double t = mtl_end();
+            if (!ok) { printf("  no kernel for T=%d\n", T); break; }
+            if (r >= 2 && t < best) best = t;
+        }
+        if (best < 1e9) printf("  %s %d: %.2f ms, %.0f GB/s\n", T == 0 ? "one-token kernel, rows" : "few-token kernel, rows",
+                               T == 0 ? 1 : T, 1e3 * best, w->nbytes / best / 1e9);
+    }
+    return 0;
+}
+
 static int cmd_mmtest(const char * path) {
     gguf_model g;
     if (!gguf_open(&g, path)) return 1;
@@ -961,6 +995,119 @@ static int cmd_tbench(const char * path, const char * tokfile, int n_prompt, int
             printf("\n");
         }
     }
+    return 0;
+}
+
+// DFlash2 block draft against plain decoding: same tokens?, how many drafts the trunk keeps per check, and time.
+// The draft runs on the GPU; Q4M_DF_CPU=1 runs the CPU reference instead, Q4M_DF_CHECK=1 both (and compares them).
+static void df_lm(void * ud, const float * h, int T, float * logits) { gpu_lm_rows((gpu_ctx *) ud, h, T, logits); }
+
+static int cmd_dftest(const char * path, const char * draft_path, const char * tokfile, int n_prompt, int n_gen) {
+    model m;
+    if (!model_load(&m, path)) return 1;
+    dflash * d = dflash_load(draft_path, &m);
+    if (!d) return 1;
+    FILE * f = fopen(tokfile, "r");
+    if (!f) { fprintf(stderr, "cannot open %s\n", tokfile); return 1; }
+    int * toks = malloc((size_t) (n_prompt + 1) * sizeof(int));
+    int n = 0;
+    while (n < n_prompt && fscanf(f, "%d", &toks[n]) == 1) n++;
+    fclose(f);
+    const int B = dflash_block(d), NV = m.hp.n_vocab, ne = m.hp.n_embd, NT = dflash_n_taps(d);
+    gpu_ctx * g = gpu_create(&m, n + n_gen + 2 * B + 64, cache_gb_env());
+    if (!g || !gpu_set_taps(g, dflash_tap_layers(d), NT)) return 1;
+    float * lg = malloc((size_t) NV * 4), * rows = malloc((size_t) GPU_VERIFY_ROWS * NV * 4);
+    float * kept = malloc((size_t) NT * B * ne * 4);
+    int * plain = malloc((size_t) (n_gen + B + 1) * sizeof(int)), * spec = malloc((size_t) (n_gen + B + 1) * sizeof(int));
+
+    // plain, one token at a time
+    gpu_set_mtp(g, false);
+    gpu_forward_batch(g, toks, n, lg);
+    double t0 = wall_s();
+    for (int k = 0; k < n_gen; ++k) {
+        plain[k] = argmax(lg, NV);
+        if (k + 1 < n_gen) gpu_forward(g, plain[k], lg, NULL, NULL);
+    }
+    const double t_plain = wall_s() - t0;
+
+    // block drafts: the prompt in chunks whose taps go into the draft's context as they are read
+    gpu_reset(g);
+    // as the server runs it: the MTP layer off, the kept-row states gpu_verify_keep needs (Q4M_DF_MTP=1: MTP on as before)
+    if (getenv("Q4M_DF_MTP")) gpu_set_mtp(g, true);
+    else gpu_set_keep_rows(g, server_keep_rows());
+    dflash_reset(d);
+    const int CH = 512;
+    size_t stride;
+    for (int i = 0; i < n; i += CH) {
+        const int T = n - i < CH ? n - i : CH;
+        gpu_forward_batch(g, toks + i, T, lg);
+        if (i + T > n - 2048) dflash_ingest(d, gpu_taps(g, &stride), stride, T, i);
+    }
+    // Q4M_DF_ROWS: how many of the block's drafts each check covers; unset, the cost budget picks per check (at most
+    // the whole block), from what rows have cost and how sure the draft is
+    int nd = B - 1;
+    const bool fixed = getenv("Q4M_DF_ROWS") != NULL;
+    if (fixed) { nd = atoi(getenv("Q4M_DF_ROWS")); if (nd < 1) nd = 1; if (nd > B - 1) nd = B - 1; }
+    spec_budget sb;
+    spb_init(&sb);
+    int ns = 0, steps = 0, kept_drafts = 0, rows_checked = 0;
+    int hist[17] = { 0 };
+    double t_draft = 0, t_check = 0, t_ingest = 0, t_keep = 0;
+    spec[ns++] = argmax(lg, NV);
+    t0 = wall_s();
+    while (ns < n_gen) {
+        const int pos = gpu_pos(g);
+        int blk[16];
+        blk[0] = spec[ns - 1];
+        double t1 = wall_s();
+        float conf[16];
+        const double tr0 = t1;
+        dflash_propose(d, blk[0], pos, blk + 1, conf, df_lm, g);
+        t_draft += wall_s() - t1;
+        const int nr = fixed ? nd : spb_rows(&sb, conf, nd);
+        t1 = wall_s();
+        gpu_forward_verify(g, blk, nr + 1, rows, NULL);
+        const double tc = wall_s() - t1;
+        int acc = 0;
+        while (acc < nr && argmax(rows + (size_t) acc * NV, NV) == blk[acc + 1]) acc++;
+        const int bonus = argmax(rows + (size_t) acc * NV, NV);
+        // the kept rows' taps, before gpu_verify_keep (it may read rows again)
+        const float * tp = gpu_taps(g, &stride);
+        for (int j = 0; j < NT; ++j) memcpy(kept + (size_t) j * B * ne, tp + j * stride, (size_t) (acc + 1) * ne * 4);
+        const double tk = wall_s();
+        if (!gpu_verify_keep(g, acc + 1)) { fprintf(stderr, "verify_keep failed\n"); return 1; }
+        t_keep += wall_s() - tk;
+        t_check += wall_s() - t1;
+        t1 = wall_s();
+        dflash_ingest(d, kept, (size_t) B * ne, acc + 1, pos);
+        t_ingest += wall_s() - t1;
+        spb_check(&sb, nr + 1, 1e3 * tc, conf, nr, acc, acc + 1, 1e3 * (wall_s() - tr0));
+        rows_checked += nr + 1;
+        for (int i = 0; i < acc && ns < n_gen; ++i) spec[ns++] = blk[i + 1];
+        if (ns < n_gen) spec[ns++] = bonus;
+        steps++;
+        kept_drafts += acc;
+        hist[acc]++;
+    }
+    const double t_spec = wall_s() - t0;
+
+    int same = 0;
+    while (same < n_gen && plain[same] == spec[same]) same++;
+    printf("plain: %d tokens in %.2f s (%.1f tok/s)\n", n_gen, t_plain, n_gen / t_plain);
+    printf("block drafts: %d checks of %.2f rows on average (%s), %.2f drafts kept per check, %.2f tokens per check\n", steps,
+           (double) rows_checked / steps, fixed ? "fixed" : "cost budget", (double) kept_drafts / steps, (double) n_gen / steps);
+    if (!fixed) spb_print(&sb, "dftest");
+    printf("  drafts kept per check:");
+    for (int i = 0; i <= nd; ++i) printf(" %d:%d", i, hist[i]);
+    printf("\n  per check: draft %.1f ms, trunk check %.0f ms (of it rollback %.0f ms), context %.0f ms; wall %.2f s\n",
+           1e3 * t_draft / steps, 1e3 * t_check / steps, 1e3 * t_keep / steps, 1e3 * t_ingest / steps, t_spec);
+    printf("  if drafting cost nothing: %.1f tok/s; as run: %.1f tok/s\n", n_gen / t_check, n_gen / t_spec);
+    if (same == n_gen) printf("same tokens as plain decoding: yes\n");
+    else printf("same tokens as plain decoding: NO, first difference at token %d (plain %d, drafts %d)\n", same, plain[same], spec[same]);
+    char buf[256];
+    printf("text: ");
+    for (int i = 0; i < n_gen; ++i) { const int l = model_token_text(&m, spec[i], buf, sizeof(buf) - 1); buf[l] = 0; printf("%s", buf); }
+    printf("\n");
     return 0;
 }
 
@@ -1400,8 +1547,10 @@ static int cmd_serve(const char * path, int port, int n_ctx) {
     if (!getenv("Q4M_BUDGET_GB") && !getenv("Q4M_CACHE_GB")) {
         const char * pe = getenv("Q4M_PROMPT_CACHE_MB");
         char v[32];
-        // drafting keeps three copies of the recurrent state (~0.25 GB) for checking drafts
-        snprintf(v, sizeof(v), "%.2f", gpu_ram_budget_gb() - (pe ? atof(pe) : 768.0) / 1024.0 - (spec_wanted() ? 0.25 : 0.0));
+        // drafting keeps copies of the recurrent state (~0.083 GB each; three for the MTP layer) for checking drafts;
+        // block drafts also hold the draft's weights and context (~0.27 GB)
+        const double spec_gb = !spec_wanted() ? 0.0 : server_dflash_path() ? 0.083 * server_keep_rows() + 0.27 : 0.25;
+        snprintf(v, sizeof(v), "%.2f", gpu_ram_budget_gb() - (pe ? atof(pe) : 768.0) / 1024.0 - spec_gb);
         setenv("Q4M_BUDGET_GB", v, 1);
     }
     if (!t) return 1;
@@ -1428,6 +1577,8 @@ int main(int argc, char ** argv) {
     if (strcmp(argv[1], "tbench") == 0 && argc >= 6) return cmd_tbench(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
     if (strcmp(argv[1], "specbench") == 0 && argc >= 6)
         return cmd_specbench(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]), argc >= 7 ? atoi(argv[6]) : 3);
+    if (strcmp(argv[1], "dftest") == 0 && argc >= 7)
+        return cmd_dftest(argv[2], argv[3], argv[4], atoi(argv[5]), atoi(argv[6]));
     if (strcmp(argv[1], "mtptest") == 0 && argc >= 6) return cmd_mtptest(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
     if (strcmp(argv[1], "longcheck") == 0 && argc >= 4) return cmd_longcheck(argv[2], argv[3]);
     if (strcmp(argv[1], "longgen") == 0 && argc >= 6) return cmd_longgen(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
@@ -1440,6 +1591,7 @@ int main(int argc, char ** argv) {
     if (strcmp(argv[1], "pingbench") == 0) return cmd_pingbench(argc >= 3 ? atoi(argv[2]) : 400);
     if (strcmp(argv[1], "dispbench") == 0) return cmd_dispbench(argc >= 3 ? atoi(argv[2]) : 1100);
     if (strcmp(argv[1], "mmtest") == 0) return cmd_mmtest(argv[2]);
+    if (strcmp(argv[1], "mvbench") == 0 && argc >= 4) return cmd_mvbench(argv[2], argv[3]);
     if (strcmp(argv[1], "qcheck") == 0) return cmd_qcheck(argc > 2 ? argv[2] : NULL);
     if (strcmp(argv[1], "mvtest") == 0) return cmd_mvtest(argv[2]);
     if (strcmp(argv[1], "ref") == 0 && argc >= 4) return cmd_ref(argv[2], argv[3]);

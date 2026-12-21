@@ -6,5 +6,9 @@
 #include "model.h"
 #include "tokenizer.h"
 
+// the DFlash2 draft the server will use (Q4M_DFLASH=1 or a path; off by default), NULL for none; and the row states it keeps per check
+const char * server_dflash_path(void);
+int          server_keep_rows(void);
+
 // serves until the process is stopped; n_ctx is the context length of the gpu_ctx
 int server_run(const model * m, tokenizer * t, gpu_ctx * g, int n_ctx, int port);

@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 // a weight on the GPU: buffer + byte offset, and its matrix shape
 typedef struct {
@@ -99,6 +101,13 @@ struct gpu_ctx {
     int * use_score;        // [n_slots] tokens that routed this slot's expert in the last big chunk (0 = none)
     uint8_t * pf_flag;      // [n_slots] loaded by a prefetch and not used yet
     bool evict_mru;
+    // Q4M_CACHE_POLICY=slru: a slot whose expert is used again while generating moves to a protected part (at most
+    // Q4M_SLRU_PROT, default 0.8, of the slots); misses evict from the rest first, so experts read once (a prompt's,
+    // a wrong guess-ahead) go before the ones decoding keeps coming back to
+    bool slru;
+    uint8_t * seg;          // [n_slots] 1 = protected
+    uint8_t * uses;         // [n_slots] uses since loaded (capped)
+    int n_prot, prot_cap;
     dispatch_group_t pend;  // background loads of the next layer's experts (prompt reading)
     dispatch_queue_t pend_q;
     int pend_e[256], pend_s[256], pend_n, pend_il;
@@ -134,6 +143,11 @@ struct gpu_ctx {
     volatile int ane_ready;
 
     gpu_stats st;
+
+    // block-draft taps (gpu_set_taps): the attention-side hc mix of a few layers, every row of the last pass
+    int tap_of[MAX_LAYERS];  // layer -> tap index, -1 when none
+    int n_tap;
+    mtl_buf * taps;          // [n_tap][T_max][n_embd]
 };
 
 static double now_s(void) {
@@ -478,6 +492,16 @@ gpu_ctx * gpu_create(const model * m, int n_ctx, double cache_gb) {
     g->last_use = calloc(g->n_slots, sizeof(uint64_t));
     g->use_score = calloc(g->n_slots, sizeof(int));
     g->pf_flag = calloc(g->n_slots, 1);
+    g->seg = calloc(g->n_slots, 1);
+    g->uses = calloc(g->n_slots, 1);
+    {
+        const char * cp = getenv("Q4M_CACHE_POLICY");
+        g->slru = cp && !strcmp(cp, "slru");
+        const char * pe = getenv("Q4M_SLRU_PROT");
+        const double f = pe ? atof(pe) : 0.8;
+        g->prot_cap = (int) (g->n_slots * (f < 0 ? 0 : f > 0.95 ? 0.95 : f));
+        if (g->slru) fprintf(stderr, "gpu: expert cache keeps experts used again in a protected part of %d slots\n", g->prot_cap);
+    }
     g->pend = dispatch_group_create();
     g->pend_q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     g->st.n_slots = g->n_slots;
@@ -604,10 +628,10 @@ void gpu_free(gpu_ctx * g) {
     for (int i = 0; i < MAX_LAYERS; ++i) ane_free(g->ane[i]);
     mtl_free(g->dense); mtl_free(g->act); mtl_free(g->slots);
     mtl_free(g->gdn_conv); mtl_free(g->gdn_state); mtl_free(g->kv_k); mtl_free(g->kv_v);
-    mtl_free(g->ple_hist); mtl_free(g->snap);
+    mtl_free(g->ple_hist); mtl_free(g->snap); if (g->taps) mtl_free(g->taps);
     if (g->rs_rows) { mtl_free(g->rs_state); mtl_free(g->rs_conv); mtl_free(g->rs_ple); } mtl_free(g->ent); mtl_free(g->bact); mtl_free(g->bint);
     mtl_free(g->idx_raw); mtl_free(g->idx_pool); mtl_free(g->iscore); mtl_free(g->isel); mtl_free(g->icnt); mtl_free(g->apart);
-    free(g->slot_of); free(g->owner); free(g->last_use); free(g->use_score); free(g->pf_flag);
+    free(g->slot_of); free(g->owner); free(g->last_use); free(g->use_score); free(g->pf_flag); free(g->seg); free(g->uses);
     free(g);
 }
 
@@ -860,6 +884,81 @@ static void enc_experts_x(gpu_ctx * g, int il, bool with_shared) {
 
 // ---- routing and the expert cache (CPU, between command buffers)
 
+// Q4M_READERS=n (default 0: off): expert reads go to n reader threads of their own, each part cut into pieces of at
+// most Q4M_READ_KB (default 256) KB, so more reads are in flight at once than GCD's one thread per core gives.
+// (Splash measured 32 readers at 9.3 GB/s against 8.1 with fewer.)
+typedef struct { int fd; uint8_t * dst; const uint8_t * src; uint64_t off, len; } rd_job;
+static struct {
+    pthread_mutex_t mu, run;
+    pthread_cond_t go, done;
+    int n_thr, gen, active, n_jobs;
+    rd_job * jobs;
+    atomic_int next;
+} g_rd = { .mu = PTHREAD_MUTEX_INITIALIZER, .run = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
+static int g_rd_want = -1, g_rd_piece = 0;
+
+static void rd_do(const rd_job * j) {
+    uint64_t done = 0;
+    while (j->fd >= 0 && done < j->len) {
+        const ssize_t r = pread(j->fd, j->dst + done, j->len - done, (off_t) (j->off + done));
+        if (r <= 0) break;
+        done += (uint64_t) r;
+    }
+    if (done < j->len) memcpy(j->dst + done, j->src + done, j->len - done);   // through the mapping instead
+}
+
+static void * rd_main(void * arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_mutex_lock(&g_rd.mu);
+    int seen = 0;   // gen starts at 0: a batch handed out before this thread got here is still seen
+    for (;;) {
+        while (g_rd.gen == seen) pthread_cond_wait(&g_rd.go, &g_rd.mu);
+        seen = g_rd.gen;
+        pthread_mutex_unlock(&g_rd.mu);
+        for (;;) {
+            const int i = atomic_fetch_add(&g_rd.next, 1);
+            if (i >= g_rd.n_jobs) break;
+            rd_do(&g_rd.jobs[i]);
+        }
+        pthread_mutex_lock(&g_rd.mu);
+        if (--g_rd.active == 0) pthread_cond_signal(&g_rd.done);
+    }
+    return NULL;
+}
+
+// 0 = use GCD; otherwise the reader threads are running
+static int readers(void) {
+    if (g_rd_want < 0) {
+        const char * e = getenv("Q4M_READERS");
+        g_rd_want = e ? atoi(e) : 0;
+        if (g_rd_want > 64) g_rd_want = 64;
+        g_rd_piece = (getenv("Q4M_READ_KB") ? atoi(getenv("Q4M_READ_KB")) : 256) * 1024;
+        if (g_rd_piece < 16384) g_rd_piece = 16384;
+        for (int i = 0; i < g_rd_want; ++i) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, rd_main, NULL) != 0) break;
+            pthread_detach(t);
+            g_rd.n_thr++;
+        }
+        if (g_rd.n_thr) fprintf(stderr, "gpu: %d expert reader threads, reads of up to %d KB\n", g_rd.n_thr, g_rd_piece / 1024);
+    }
+    return g_rd.n_thr;
+}
+
+static void rd_run(rd_job * jobs, int n) {
+    pthread_mutex_lock(&g_rd.run);   // one batch at a time (a background load and a foreground one never overlap, but)
+    pthread_mutex_lock(&g_rd.mu);
+    g_rd.jobs = jobs;
+    g_rd.n_jobs = n;
+    atomic_store(&g_rd.next, 0);
+    g_rd.active = g_rd.n_thr;
+    g_rd.gen++;
+    pthread_cond_broadcast(&g_rd.go);
+    while (g_rd.active) pthread_cond_wait(&g_rd.done, &g_rd.mu);
+    pthread_mutex_unlock(&g_rd.mu);
+    pthread_mutex_unlock(&g_rd.run);
+}
+
 // reads experts eid[i] of layer il into slot[i], in parallel direct reads
 static double load_experts_raw(gpu_ctx * g, int il, const int * eid, const int * slot, int n) {
     if (n == 0) return 0;
@@ -867,6 +966,28 @@ static double load_experts_raw(gpu_ctx * g, int il, const int * eid, const int *
     const glayer * L = &g->L[il];
     uint8_t * slots = mtl_contents(g->slots);
     const uint64_t ss = g->slot_size;
+    if (readers() > 0) {
+        int nj = 0;
+        for (int p = 0; p < 3; ++p) nj += n * (int) ((L->ex[p].bytes + g_rd_piece - 1) / g_rd_piece);
+        rd_job * jobs = malloc((size_t) nj * sizeof(rd_job));
+        if (jobs) {
+            nj = 0;
+            for (int j = 0; j < n; ++j)
+                for (int p = 0; p < 3; ++p) {
+                    const exp_part * e = &L->ex[p];
+                    uint8_t * dst = slots + (size_t) slot[j] * ss + e->slot_off;
+                    const uint64_t off = e->file_off + (uint64_t) eid[j] * e->bytes;
+                    const uint8_t * src = e->src + (uint64_t) eid[j] * e->bytes;
+                    for (uint64_t o = 0; o < e->bytes; o += (uint64_t) g_rd_piece) {
+                        const uint64_t len = e->bytes - o < (uint64_t) g_rd_piece ? e->bytes - o : (uint64_t) g_rd_piece;
+                        jobs[nj++] = (rd_job) { e->fd, dst + o, src + o, off + o, len };
+                    }
+                }
+            rd_run(jobs, nj);
+            free(jobs);
+            return now_s() - t0;
+        }
+    }
     // one task per part: the disk is the limit, and more readers reach it sooner (4 fixed threads: 5.6 s instead of
     // 4.4 s of expert reading for 2048 tokens; the Metal driver's ~1 s of late buffer starts did not improve either)
     dispatch_apply((size_t) n * 3, DISPATCH_APPLY_AUTO, ^(size_t i) {
@@ -889,6 +1010,21 @@ static void load_experts(gpu_ctx * g, int il, const int * eid, const int * slot,
     g->st.t_fill += load_experts_raw(g, il, eid, slot, n);
 }
 
+// slru: slot s was used again; over the protected part's size, its least recently used slot goes back to the rest
+// (as if just used, so it gets a second chance there)
+static void slru_promote(gpu_ctx * g, int s) {
+    g->seg[s] = 1;
+    g->n_prot++;
+    if (g->n_prot <= g->prot_cap) return;
+    int d = -1;
+    for (int i = 0; i < g->n_slots; ++i)
+        if (g->seg[i] && i != s && (d < 0 || g->last_use[i] < g->last_use[d])) d = i;
+    if (d < 0) return;
+    g->seg[d] = 0;
+    g->n_prot--;
+    g->last_use[d] = g->tick;
+}
+
 // makes experts eid[0..n) of layer il resident and returns their slots; prefetch only changes the counters.
 // slots used at the current tick are never evicted, so the layer the GPU is running stays intact.
 // plans the loads into miss_e / miss_s (room for n) and returns how many; ensure() loads them right away
@@ -902,6 +1038,8 @@ static int ensure_plan(gpu_ctx * g, int il, const int * eid, int n, int * out_sl
             if (!prefetch) {
                 g->st.hits++;
                 if (g->pf_flag[s]) { g->st.prefetch_useful++; g->pf_flag[s] = 0; }
+                if (g->uses[s] < 255) g->uses[s]++;
+                if (g->slru && !g->evict_mru && !g->seg[s] && g->uses[s] >= 2) slru_promote(g, s);
             }
         } else {
             if (prefetch) g->st.prefetch_loads++; else g->st.misses++;
@@ -911,12 +1049,15 @@ static int ensure_plan(gpu_ctx * g, int il, const int * eid, int n, int * out_sl
                 // least recently used; while reading a prompt the most recently used instead: the layers come
                 // round in a cycle longer than the cache, where LRU would evict every expert before its next use
                 s = -1;
-                for (int i = 0; i < g->n_slots; ++i) {
-                    if (g->last_use[i] == g->tick) continue;
-                    if (s < 0 || (g->evict_mru ? g->last_use[i] > g->last_use[s] : g->last_use[i] < g->last_use[s])) s = i;
-                }
+                for (int pass = g->slru ? 0 : 1; s < 0 && pass < 2; ++pass)   // slru: the unprotected slots first
+                    for (int i = 0; i < g->n_slots; ++i) {
+                        if (g->last_use[i] == g->tick || (pass == 0 && g->seg[i])) continue;
+                        if (s < 0 || (g->evict_mru ? g->last_use[i] > g->last_use[s] : g->last_use[i] < g->last_use[s])) s = i;
+                    }
                 g->slot_of[g->owner[s]] = -1;
+                if (g->seg[s]) { g->seg[s] = 0; g->n_prot--; }
             }
+            g->uses[s] = prefetch ? 0 : 1;
             g->owner[s] = key;
             g->slot_of[key] = s;
             g->use_score[s] = 1;
@@ -1103,6 +1244,13 @@ static void enc_snap(gpu_ctx * g, int il, int st, size_t src, uint32_t n) {
     mtl_run(g->k_copy, ca, 2, &nn, sizeof(nn), NULL, 0, groups_of(nn, 256), 256);
 }
 
+// copies T rows of the hc mix into the tap slot of layer il (row 0 of the last pass first)
+static void enc_tap(gpu_ctx * g, int il, mtl_arg src, uint32_t T) {
+    const uint32_t nn = T * (uint32_t) g->m->hp.n_embd;
+    const mtl_arg ca[2] = { src, { g->taps, (size_t) g->tap_of[il] * g->T_max * g->m->hp.n_embd * 4 } };
+    mtl_run(g->k_copy, ca, 2, &nn, sizeof(nn), NULL, 0, groups_of(nn, 256), 256);
+}
+
 void gpu_forward(gpu_ctx * g, int tok, float * logits, capture_fn cap, void * cap_ud) {
     const model * m = g->m;
     const hparams * hp = &m->hp;
@@ -1132,6 +1280,7 @@ void gpu_forward(gpu_ctx * g, int tok, float * logits, capture_fn cap, void * ca
         enc_hc_mix(g, &L->hc_attn_norm, &L->hc_attn_di, &L->hc_attn_up);
         PM('h');
         if (cap) enc_snap(g, il, 0, g->a.mixed, n);
+        if (g->n_tap && g->tap_of[il] >= 0) enc_tap(g, il, A(g, g->a.mixed), 1);
         if (m->layers[il].recurrent) { enc_gdn(g, il); PM('g'); } else { enc_attn(g, il); PM('a'); }
         if (cap) enc_snap(g, il, 1, g->a.out, n);
         enc_hc_combine(g);
@@ -1602,6 +1751,7 @@ static void enc_chunk_layer(gpu_ctx * g, int il, uint32_t T) {
     const int n = hp->n_embd, NE = hp->n_expert;
     if (m->layers[il].ple) b_ple(g, il, T);
     b_hc_mix(g, &L->hc_attn_norm, &L->hc_attn_di, &L->hc_attn_up, 0, T);
+    if (g->n_tap && g->tap_of[il] >= 0) enc_tap(g, il, BA(g, g->b.mixed), T);
     if (m->layers[il].recurrent) b_gdn(g, il, T); else b_attn(g, il, T);
     b_hc_combine(g, T);
     b_hc_mix(g, &L->hc_ffn_norm, &L->hc_ffn_di, &L->hc_ffn_up, 0, T);
@@ -1926,18 +2076,30 @@ static void mtp_flush(gpu_ctx * g) {
     mtp_catchup(g, g->mpend_toks, (uint32_t) n, g->mpend_pos0);
 }
 
+bool gpu_set_keep_rows(gpu_ctx * g, int rows) {
+    if (rows < 1) rows = 1;
+    if (rows > GPU_VERIFY_ROWS - 1) rows = GPU_VERIFY_ROWS - 1;
+    if (g->rs_rows == rows) return true;
+    if (g->rs_rows) { mtl_free(g->rs_state); mtl_free(g->rs_conv); mtl_free(g->rs_ple); g->rs_rows = 0; }
+    g->rs_state = mtl_alloc((size_t) rows * mtl_size(g->gdn_state));
+    g->rs_conv = mtl_alloc((size_t) rows * mtl_size(g->gdn_conv));
+    g->rs_ple = mtl_alloc((size_t) rows * mtl_size(g->ple_hist));
+    if (!g->rs_state || !g->rs_conv || !g->rs_ple) {
+        if (g->rs_state) mtl_free(g->rs_state);
+        if (g->rs_conv) mtl_free(g->rs_conv);
+        if (g->rs_ple) mtl_free(g->rs_ple);
+        return false;
+    }
+    g->rs_rows = rows;
+    if (getenv("Q4M_DEBUG_MEM"))
+        fprintf(stderr, "gpu: draft checking keeps %d row states, %.0f MB\n", rows,
+                rows * (mtl_size(g->gdn_state) + mtl_size(g->gdn_conv) + mtl_size(g->ple_hist)) / 1048576.0);
+    return true;
+}
+
 void gpu_set_mtp(gpu_ctx * g, bool on) {
     g->mtp_on = on && g->has_mtp;
-    if (g->mtp_on && !g->rs_rows) {
-        const int rows = GPU_SPEC_MAX_DRAFT;
-        g->rs_state = mtl_alloc((size_t) rows * mtl_size(g->gdn_state));
-        g->rs_conv = mtl_alloc((size_t) rows * mtl_size(g->gdn_conv));
-        g->rs_ple = mtl_alloc((size_t) rows * mtl_size(g->ple_hist));
-        if (g->rs_state && g->rs_conv && g->rs_ple) g->rs_rows = rows;
-        if (getenv("Q4M_DEBUG_MEM"))
-            fprintf(stderr, "gpu: draft checking keeps %d row states, %.0f MB\n", rows,
-                    rows * (mtl_size(g->gdn_state) + mtl_size(g->gdn_conv) + mtl_size(g->ple_hist)) / 1048576.0);
-    }
+    if (g->mtp_on && !g->rs_rows) gpu_set_keep_rows(g, GPU_SPEC_MAX_DRAFT);
 }
 
 // reads token tok at kv_pos through the MTP layer, paired with the residual in mtp_h; leaves the logits in
@@ -2209,3 +2371,49 @@ int gpu_top_prob(const float * lg, int n, float * p) {
 }
 
 bool spec_wanted(void) { const char * e = getenv("Q4M_SPEC"); return !e || strcmp(e, "0") != 0; }
+
+// ---- block-draft taps
+
+bool gpu_set_taps(gpu_ctx * g, const int * layers, int n) {
+    const hparams * hp = &g->m->hp;
+    for (int i = 0; i < MAX_LAYERS; ++i) g->tap_of[i] = -1;
+    if (g->taps) { mtl_free(g->taps); g->taps = NULL; }
+    g->n_tap = 0;
+    if (n <= 0) return true;
+    for (int j = 0; j < n; ++j) {
+        if (layers[j] < 0 || layers[j] >= hp->n_layer || g->tap_of[layers[j]] >= 0) return false;
+        g->tap_of[layers[j]] = j;
+    }
+    g->taps = mtl_alloc((size_t) n * g->T_max * hp->n_embd * 4);
+    if (!g->taps) { for (int i = 0; i < MAX_LAYERS; ++i) g->tap_of[i] = -1; return false; }
+    g->n_tap = n;
+    return true;
+}
+
+const float * gpu_taps(gpu_ctx * g, size_t * stride) {
+    if (stride) *stride = (size_t) g->T_max * g->m->hp.n_embd;
+    return g->taps ? mtl_contents(g->taps) : NULL;
+}
+
+void gpu_lm_rows(gpu_ctx * g, const float * h, int T, float * logits) {
+    const hparams * hp = &g->m->hp;
+    const int n = hp->n_embd;
+    if (T > GPU_VERIFY_ROWS || T > g->T_max) abort();
+    static int prof = -1, calls;
+    static double t_wall, t_gpu, t_out;
+    if (prof < 0) prof = getenv("Q4M_DF_PROF") && getenv("Q4M_DF_PROF")[0] == '1';
+    const double t0 = now_s();
+    memcpy((float *) mtl_contents(g->bact) + g->b.mixed, h, (size_t) T * n * sizeof(float));
+    mtl_begin();
+    mm(g, &g->output, g->b.mixed, n, g->b.vlogits, hp->n_vocab, (uint32_t) T);
+    const double gt = mtl_end();
+    g->st.t_gpu_busy += gt;
+    const double t1 = now_s();
+    memcpy(logits, (const float *) mtl_contents(g->bact) + g->b.vlogits, (size_t) T * hp->n_vocab * sizeof(float));
+    if (prof) {   // Q4M_DF_PROF=1: where the vocabulary scores' time goes
+        t_wall += now_s() - t0; t_gpu += gt; t_out += now_s() - t1;
+        if (++calls % 16 == 0)
+            fprintf(stderr, "vocabulary scores per call over %d: %.2f ms, of it GPU %.2f ms, copying out %.2f ms\n", calls,
+                    1e3 * t_wall / calls, 1e3 * t_gpu / calls, 1e3 * t_out / calls);
+    }
+}

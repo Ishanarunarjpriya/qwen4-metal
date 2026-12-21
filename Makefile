@@ -4,7 +4,7 @@ OBJCFLAGS = -O2 -g -Wall -fobjc-arc
 LDFLAGS = -framework Metal -framework Foundation -framework CoreML -framework Accelerate
 
 OBJ = build/main.o build/gguf.o build/quant.o build/model.o build/forward.o build/gpu.o build/metal.o build/tokenizer.o \
-      build/json.o build/chat.o build/server.o build/ane.o
+      build/json.o build/chat.o build/server.o build/ane.o build/dflash.o build/spec_budget.o
 
 q4m: $(OBJ)
 	$(CC) $(OBJ) $(LDFLAGS) -o $@
@@ -53,7 +53,11 @@ build/test_quant: tests/test_quant.c src/quant.c src/gguf.c src/*.h | build
 build/gguf_str: tools/gguf_str.c src/gguf.c src/*.h | build
 	$(CC) $(CFLAGS) tools/gguf_str.c src/gguf.c -o $@
 
-test: build/test_quant
+build/test_budget: tests/test_budget.c src/spec_budget.c src/spec_budget.h | build
+	$(CC) $(CFLAGS) tests/test_budget.c src/spec_budget.c -o $@
+
+test: build/test_quant build/test_budget
 	./build/test_quant
+	./build/test_budget
 
 .PHONY: test

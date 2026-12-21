@@ -52,6 +52,9 @@ void      gpu_forward_verify(gpu_ctx * g, const int * toks, int n_tok, float * l
 // (or all of them) without reading anything again; more by going back to row GPU_SPEC_MAX_DRAFT - 1 and reading the
 // rest of the kept rows again in one pass. Needs drafting on (gpu_set_mtp).
 bool      gpu_verify_keep(gpu_ctx * g, int k);
+// how many rows' recurrent state each check keeps (gpu_set_mtp makes GPU_SPEC_MAX_DRAFT); each costs ~one GDN state.
+// Block drafts keep more without the MTP layer. False if the memory is not there (the old rows are gone then too).
+bool      gpu_set_keep_rows(gpu_ctx * g, int rows);
 
 // MTP draft: gpu_mtp_start seeds the chain with the trunk residual of the token just read; each gpu_mtp_step reads
 // one token at kv_pos and leaves its logits in gpu_mtp_logits and the residual for the next step
@@ -85,6 +88,14 @@ void        gpu_state_restore_cells(gpu_ctx * g, const gpu_state * s);   // only
 bool        gpu_state_write(FILE * f, const gpu_state * s);
 gpu_state * gpu_state_read(FILE * f, gpu_ctx * g);
 size_t      gpu_state_bytes(const gpu_state * s);
+
+// Block drafts (DFlash2) read the attention-side hc mix of a few trunk layers. With taps set, every pass copies those
+// rows into a buffer: tap j of row r of the last pass is at gpu_taps(...)[j * stride + r * n_embd]. The rows are those
+// of the last chunk the pass read (gpu_forward_batch reads long prompts in chunks of up to T_max tokens).
+bool          gpu_set_taps(gpu_ctx * g, const int * layers, int n);   // n = 0 turns them off
+const float * gpu_taps(gpu_ctx * g, size_t * stride);
+// the trunk's output projection on T <= GPU_VERIFY_ROWS rows of n_embd (a draft's hidden rows): logits [T][n_vocab]
+void          gpu_lm_rows(gpu_ctx * g, const float * h, int T, float * logits);
 
 // the top token of n logits and its probability
 int gpu_top_prob(const float * lg, int n, float * p);

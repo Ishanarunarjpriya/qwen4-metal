@@ -5,6 +5,8 @@
 
 #include "chat.h"
 #include "json.h"
+#include "spec_budget.h"
+#include "dflash.h"
 #include "web_src.h"   // web/index.html, made by the Makefile
 
 #include <math.h>
@@ -66,7 +68,34 @@ typedef struct {
     bool          live_ok;        // live entries on (Q4M_LIVE_CACHE)
     int *         live_toks;      // tokens whose attention cells the engine's buffers hold, [0, live_n)
     int           live_n, live_cap;
+    // block drafts (DFlash2, in place of the MTP layer): the draft, the tokens its context was read from
+    // ([0, df_n); cells past that are forgotten when the next request starts), its cost budget, kept rows' taps
+    dflash *      df;
+    int *         df_toks;
+    int           df_n, df_cap, df_rows;   // df_rows > 0: a fixed number of drafts per check (Q4M_DF_ROWS)
+    spec_budget   dsb;
+    float *       df_kept;
 } srv;
+
+// the trunk's output projection for the draft's hidden rows
+static void df_lm(void * ud, const float * h, int T, float * logits) { gpu_lm_rows((gpu_ctx *) ud, h, T, logits); }
+
+// reads seq[a, b) into the engine (at positions a..); with block drafts on, the rows in the draft's window before b
+// also go into its context, a chunk at a time (the taps hold one chunk)
+static void prefill(srv * s, const int * seq, int a, int b, float * logits) {
+    if (!s->df) { gpu_forward_batch(s->g, seq + a, b - a, logits); return; }
+    const int w0 = b - DFLASH_CTX;
+    if (w0 > a) { gpu_forward_batch(s->g, seq + a, w0 - a, logits); a = w0; }
+    size_t stride;
+    gpu_taps(s->g, &stride);
+    const int ch = (int) (stride / (size_t) s->m->hp.n_embd);
+    while (a < b) {
+        const int T = b - a < ch ? b - a : ch;
+        gpu_forward_batch(s->g, seq + a, T, logits);
+        dflash_ingest(s->df, gpu_taps(s->g, &stride), stride, T, a);
+        a += T;
+    }
+}
 
 // ---- sockets
 
@@ -508,6 +537,49 @@ static int pc_longest(srv * s, const int * toks, int n, bool touch) {
     return best;
 }
 
+// writes the text of toks[a, b) to stderr on one line, newlines and control bytes escaped
+static void log_toks(const srv * s, const int * toks, int a, int b) {
+    char txt[256];
+    for (int i = a; i < b; ++i) {
+        const int len = model_token_text(s->m, toks[i], txt, (int) sizeof(txt));
+        for (int j = 0; j < len; ++j) {
+            const unsigned char c = (unsigned char) txt[j];
+            if (c == '\n') fputs("\\n", stderr);
+            else if (c == '\t') fputs("\\t", stderr);
+            else if (c < 0x20) fprintf(stderr, "\\x%02x", c);
+            else fputc(c, stderr);
+        }
+    }
+}
+
+// where the prompt stops matching what the cache last saw: the longest common prefix with any entry or with the
+// engine's live tokens. Logged only when that source goes on past the match, so tokens the prompt shared with it
+// (up to the match) could not all be reused. Q4M_PC_MISMATCH=0 turns it off.
+static void pc_log_mismatch(const srv * s, const int * toks, int n) {
+    static int on = -1;
+    if (on < 0) { const char * e = getenv("Q4M_PC_MISMATCH"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    int best = 0, src = -2, src_n = 0, hit = 0;   // src: entry index, -1 the live tokens
+    const int * src_toks = NULL;
+    for (int i = -1; i < N_PCACHE; ++i) {
+        const int * t = i < 0 ? s->live_toks : s->pc[i].toks;
+        const int tn = i < 0 ? s->live_n : (s->pc[i].state ? s->pc[i].n : 0);
+        if (!t || !tn) continue;
+        const int lim = tn < n ? tn : n;
+        int l = 0;
+        while (l < lim && t[l] == toks[l]) l++;
+        if (i >= 0 && l == tn && tn > hit) hit = tn;
+        if (l > best || (l == best && tn > src_n)) { best = l; src = i; src_n = tn; src_toks = t; }
+    }
+    if (src < -1 || best >= src_n || best >= n) return;   // nothing cached, or the prompt simply extends it
+    fprintf(stderr, "q4m: cache mismatch: prompt matches %s (%d tokens) for %d tokens, cache reuses %d; %d tokens reread\n",
+            src < 0 ? "the last reply" : "a saved entry", src_n, best, hit, n - hit);
+    const int a = best > 12 ? best - 12 : 0;
+    fputs("q4m:   before: \"", stderr); log_toks(s, toks, a, best); fputs("\"\n", stderr);
+    fputs("q4m:   prompt: \"", stderr); log_toks(s, toks, best, best + 24 < n ? best + 24 : n); fputs("\"\n", stderr);
+    fputs("q4m:   cached: \"", stderr); log_toks(s, src_toks, best, best + 24 < src_n ? best + 24 : src_n); fputs("\"\n", stderr);
+}
+
 static void live_set(srv * s, const int * toks, int n);
 static void pc_materialize(srv * s, int p);
 
@@ -924,6 +996,14 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
                     s->pc[i].n <= n_tok && memcmp(s->pc[i].toks, seq, (size_t) s->pc[i].n * sizeof(int)) == 0);
         fprintf(stderr, "live_n %d, engine at %d\n", s->live_n, gpu_pos(s->g));
     }
+    pc_log_mismatch(s, seq, n_tok);
+    // the draft's context holds the rows of the last sequence: what this prompt shares with it stays
+    if (s->df) {
+        int L = 0;
+        while (L < s->df_n && L < n_tok && s->df_toks[L] == seq[L]) L++;
+        dflash_truncate(s->df, L);
+        s->df_n = L;
+    }
     // continue from the longest saved sequence that the prompt starts with
     const int hit = pc_longest(s, seq, n_tok, true);
     int p = 0;
@@ -942,7 +1022,7 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
     if (sys_end > p && sys_end < n_tok && sys_end >= 256) {
         pc_materialize(s, p);
         if (s->live_n > p) s->live_n = p;
-        gpu_forward_batch(s->g, seq + p, sys_end - p, s->logits);
+        prefill(s, seq, p, sys_end, s->logits);
         live_set(s, seq, sys_end);
         pc_save_file(s, pc_add(s, seq, sys_end, s->logits));
         p = sys_end;
@@ -950,7 +1030,7 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
     if (p < n_tok) {
         pc_materialize(s, p);
         if (s->live_n > p) s->live_n = p;
-        gpu_forward_batch(s->g, seq + p, n_tok - p, s->logits);
+        prefill(s, seq, p, n_tok, s->logits);
         live_set(s, seq, n_tok);
         pc_add(s, seq, n_tok, s->logits);
     }
@@ -990,6 +1070,16 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
     const float min_p = getenv("Q4M_DRAFT_P") ? (float) atof(getenv("Q4M_DRAFT_P")) : 0.8f;
     if (n_draft < 1) n_draft = 1;
     if (n_draft > GPU_SPEC_MAX_DRAFT) n_draft = GPU_SPEC_MAX_DRAFT;
+    // Q4M_DRAFT_BUDGET=1: instead of the fixed bar, an MTP draft is added while it pays for its row at the rate
+    // measured so far (spec_budget.h: a learned cost line and kept-chance), up to the rows the rollback keeps
+    static spec_budget sb;
+    static int sb_state = -1;
+    if (sb_state < 0) { const char * e = getenv("Q4M_DRAFT_BUDGET"); sb_state = e && e[0] == '1'; if (sb_state) spb_init(&sb); }
+    const bool budget = spec && !s->df && sb_state == 1;
+    // block drafts (DFlash2, see server_run): one draft pass proposes block - 1 tokens; the cost budget (dsb) checks the
+    // prefix that pays for its rows, or Q4M_DF_ROWS of them
+    const int df_b1 = s->df ? dflash_block(s->df) - 1 : 0;
+    if (budget) n_draft = GPU_SPEC_MAX_DRAFT;
     // copy drafting (Q4M_LOOKUP=0 turns it off): a match of Q4M_LOOKUP_NGRAM tokens (default 4) earlier in the
     // sequence drafts up to Q4M_LOOKUP_MAX tokens (default 16) in place of the MTP layer's 1-2; the length adapts,
     // doubling after a draft kept whole and dropping to what was kept after a miss
@@ -998,7 +1088,8 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
     int lk_max = getenv("Q4M_LOOKUP_MAX") ? atoi(getenv("Q4M_LOOKUP_MAX")) : 16;
     if (lk_max > GPU_VERIFY_ROWS - 1) lk_max = GPU_VERIFY_ROWS - 1;
     int lk_cap = lk_max, lk_rounds = 0, lk_drafted = 0, lk_kept = 0;
-    const int max_draft = lk_on && lk_max > n_draft ? lk_max : n_draft;
+    int max_draft = lk_on && lk_max > n_draft ? lk_max : n_draft;
+    if (df_b1 > max_draft) max_draft = df_b1;
     float * rows = spec ? malloc((size_t) GPU_VERIFY_ROWS * NVv * sizeof(float)) : NULL;
     int q[GPU_VERIFY_ROWS], qh = 0, qn = 0, round_acc = 0, q_out = 0;
     bool from_q = false;
@@ -1042,25 +1133,54 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
         }
         // the MTP layer's first guess always; a copy draft is used only when it starts with that guess (where the text
         // stops repeating, the two usually disagree, and a long wrong draft costs more than the MTP's short one)
-        gpu_mtp_start(s->g);
+        const double t_round = now_s();
+        float conf[GPU_VERIFY_ROWS];
+        double p_cum = 1;
+        const bool explore = budget && spb_exploring(&sb);
+        if (s->df) {
+            int dd[16];
+            float dc[16];
+            dflash_propose(s->df, tok, P, dd, dc, df_lm, s->g);
+            if (lkn && dd[0] == lkd[0]) {   // a copy draft that starts the same way goes further
+                lk = true;
+                for (int i = 0; i < lkn; ++i) draft[i] = lkd[i];
+                nd = lkn;
+            } else {
+                const int nr = s->df_rows > 0 ? (s->df_rows < df_b1 ? s->df_rows : df_b1) : spb_rows(&s->dsb, dc, df_b1);
+                while (nd < nr) {
+                    conf[nd] = dc[nd];
+                    draft[nd] = dd[nd];
+                    nd++;
+                    if (dd[nd - 1] == s->id_eos || dd[nd - 1] == s->id_im_end) break;
+                }
+            }
+        }
+        if (!s->df) gpu_mtp_start(s->g);
         int chain = tok;
-        while (nd < n_draft) {
+        while (!s->df && nd < n_draft) {
+            const double t_step = now_s();
             gpu_mtp_step(s->g, chain, P + nd);
             float pr;
             chain = gpu_top_prob(gpu_mtp_logits(s->g), NVv, &pr);
+            if (budget) spb_draft_time(&sb, 1e3 * (now_s() - t_step));
             if (nd == 0 && lkn && chain == lkd[0]) {
                 lk = true;
                 for (int i = 0; i < lkn; ++i) draft[i] = lkd[i];
                 nd = lkn;
                 break;
             }
-            if (pr < min_p) break;   // unsure: check what there is (possibly just tok)
+            if (budget) {
+                p_cum *= spb_prob(&sb, pr, nd);
+                if (!explore && !spb_take(&sb, p_cum)) break;   // this row would cost more than it is likely to give
+            } else if (pr < min_p) break;   // unsure: check what there is (possibly just tok)
+            conf[nd] = pr;
             draft[nd++] = chain;
             if (chain == s->id_eos || chain == s->id_im_end) break;
         }
         int batch[GPU_VERIFY_ROWS];
         batch[0] = tok;
         for (int i = 0; i < nd; ++i) batch[i + 1] = draft[i];
+        const double t_check = now_s();
         gpu_forward_verify(s->g, batch, nd + 1, rows, NULL);
         int acc = 0, next = -1;
         while (acc < nd) {   // the trunk's own choice at each row; a draft stays while it matches
@@ -1069,7 +1189,21 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
             acc++;
         }
         if (next < 0) next = pick_lg(s, &sp, rows + (size_t) acc * NVv);
+        if (s->df) {   // the kept rows' taps, before gpu_verify_keep (it may read rows again)
+            size_t stride;
+            const float * tp = gpu_taps(s->g, &stride);
+            const int ne = s->m->hp.n_embd, nt = dflash_n_taps(s->df);
+            for (int j = 0; j < nt; ++j)
+                memcpy(s->df_kept + (size_t) j * GPU_VERIFY_ROWS * ne, tp + j * stride, (size_t) (acc + 1) * ne * sizeof(float));
+        }
+        const double t_checked = now_s();
         gpu_verify_keep(s->g, acc + 1);
+        if (s->df) {
+            dflash_ingest(s->df, s->df_kept, (size_t) GPU_VERIFY_ROWS * s->m->hp.n_embd, acc + 1, P);
+            if (!lk && s->df_rows <= 0)
+                spb_check(&s->dsb, nd + 1, 1e3 * (t_checked - t_check), conf, nd, acc, acc + 1, 1e3 * (now_s() - t_round));
+        }
+        if (budget) spb_check(&sb, nd + 1, 1e3 * (now_s() - t_check), lk ? NULL : conf, nd, acc, acc + 1, 1e3 * (now_s() - t_round));
         memcpy(s->logits, rows + (size_t) acc * NVv, (size_t) NVv * sizeof(float));
         for (int i = 0; i <= acc; ++i) seq[n_seq++] = batch[i];
         n_drafted += nd;
@@ -1097,7 +1231,19 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
             memcpy(s->logits, rows + (size_t) drafts_out * NVv, (size_t) NVv * sizeof(float));
         }
     }
+    // the draft's context now holds this sequence's rows (and maybe a few past its end, forgotten next time)
+    if (s->df) {
+        if (n_seq > s->df_cap) {
+            int * nt = realloc(s->df_toks, (size_t) n_seq * sizeof(int));
+            if (nt) { s->df_toks = nt; s->df_cap = n_seq; }
+        }
+        s->df_n = n_seq <= s->df_cap ? n_seq : 0;
+        if (s->df_n) memcpy(s->df_toks, seq, (size_t) n_seq * sizeof(int));
+        else dflash_reset(s->df);
+    }
     if (spec && n_drafted) fprintf(stderr, "q4m: drafts kept %d of %d (%.0f%%)\n", n_kept, n_drafted, 100.0 * n_kept / n_drafted);
+    if (budget) spb_print(&sb, "draft");
+    if (s->df && s->df_rows <= 0) spb_print(&s->dsb, "block draft");
     if (lk_rounds) fprintf(stderr, "q4m: copy drafts: %d rounds, kept %d of %d tokens\n", lk_rounds, lk_kept, lk_drafted);
     free(rows);
     reply_rest(&r);
@@ -1273,6 +1419,25 @@ static void dispatch(srv * s, int fd, const http_req * r) {
     "made by Anthropic, OpenAI or Google. You have no internet access unless a tool gives you some. Today's date " \
     "is {date}."
 
+const char * server_dflash_path(void) {
+    static char path[1024];
+    const char * e = getenv("Q4M_DFLASH");
+    if (!e || !e[0] || !strcmp(e, "0") || !strcmp(e, "off")) return NULL;   // off unless asked for
+    if (strcmp(e, "1") && strcmp(e, "on")) snprintf(path, sizeof(path), "%s", e);
+    else {
+        const char * home = getenv("HOME");
+        if (!home) return NULL;
+        snprintf(path, sizeof(path), "%s/Models/qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf", home);
+    }
+    return access(path, R_OK) == 0 ? path : NULL;
+}
+
+int server_keep_rows(void) {
+    const char * e = getenv("Q4M_DF_KEEP_ROWS");
+    const int r = e ? atoi(e) : 5;
+    return r < 1 ? 1 : r > GPU_VERIFY_ROWS - 1 ? GPU_VERIFY_ROWS - 1 : r;
+}
+
 int server_run(const model * m, tokenizer * t, gpu_ctx * g, int n_ctx, int port) {
     signal(SIGPIPE, SIG_IGN);
     {
@@ -1293,10 +1458,35 @@ int server_run(const model * m, tokenizer * t, gpu_ctx * g, int n_ctx, int port)
     const char * pe = getenv("Q4M_PROMPT_CACHE_MB");
     s.pc_cap = (size_t) ((pe ? atof(pe) : 768.0) * 1024 * 1024);
     for (int i = 0; i < N_PCACHE; ++i) s.pc[i].parent = -1;
-    s.spec = gpu_has_mtp(g) && spec_wanted();
     s.live_ok = !(getenv("Q4M_LIVE_CACHE") && strcmp(getenv("Q4M_LIVE_CACHE"), "0") == 0);
-    gpu_set_mtp(g, s.spec);
-    s.model_fp = model_fingerprint(m) ^ (s.spec ? 0x5bd1e995ull : 0);   // saved points differ with drafting on
+    // drafting: the MTP layer; Q4M_DFLASH=1 (the draft in ~/Models/qwen4-dflash2/) or =path uses DFlash2 block drafts
+    // instead. Off by default: on an M3 Pro a check row costs 12-25 ms, so they were slower than plain decoding
+    // (2026-12-19: 0.6-0.85x of it, prose ~11 tok/s against ~20)
+    const char * dfp = spec_wanted() ? server_dflash_path() : NULL;
+    if (dfp) {
+        s.df = dflash_load(dfp, m);
+        const int nt = s.df ? dflash_n_taps(s.df) : 0;
+        s.df_kept = s.df ? malloc((size_t) nt * GPU_VERIFY_ROWS * m->hp.n_embd * sizeof(float)) : NULL;
+        if (s.df && (!s.df_kept || !gpu_set_taps(g, dflash_tap_layers(s.df), nt) || !gpu_set_keep_rows(g, server_keep_rows()))) {
+            fprintf(stderr, "q4m: not enough memory for block drafts, using the MTP layer\n");
+            gpu_set_taps(g, NULL, 0);
+            dflash_free(s.df);
+            free(s.df_kept);
+            s.df = NULL;
+            s.df_kept = NULL;
+        }
+        if (s.df) {
+            spb_init(&s.dsb);
+            const char * re = getenv("Q4M_DF_ROWS");
+            s.df_rows = re ? atoi(re) : 0;
+            fprintf(stderr, "q4m: block drafts (DFlash2) from %s, %d per check at most, %s\n", dfp, dflash_block(s.df) - 1,
+                    s.df_rows > 0 ? "fixed count (Q4M_DF_ROWS)" : "count set by the cost budget");
+        }
+    }
+    s.spec = spec_wanted() && (s.df || gpu_has_mtp(g));
+    gpu_set_mtp(g, s.spec && !s.df);
+    // saved points differ with the MTP layer on (its cells are part of them); block drafts leave the trunk's cells alone
+    s.model_fp = model_fingerprint(m) ^ (s.spec && !s.df ? 0x5bd1e995ull : 0);
     pc_init_dir(&s);
 
     // Started by launchd on demand: it holds the port and hands its sockets over ("Listeners" in the plist).

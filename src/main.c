@@ -1000,7 +1000,9 @@ static int cmd_tbench(const char * path, const char * tokfile, int n_prompt, int
 
 // DFlash2 block draft against plain decoding: same tokens?, how many drafts the trunk keeps per check, and time.
 // The draft runs on the GPU; Q4M_DF_CPU=1 runs the CPU reference instead, Q4M_DF_CHECK=1 both (and compares them).
-static void df_lm(void * ud, const float * h, int T, float * logits) { gpu_lm_rows((gpu_ctx *) ud, h, T, logits); }
+static void df_lm(void * ud, const float * h, int T, int nv, int k, float * vals, int * ids) {
+    gpu_lm_topk((gpu_ctx *) ud, h, T, nv, k, vals, ids);
+}
 
 static int cmd_dftest(const char * path, const char * draft_path, const char * tokfile, int n_prompt, int n_gen) {
     model m;
@@ -1054,6 +1056,9 @@ static int cmd_dftest(const char * path, const char * draft_path, const char * t
     int hist[17] = { 0 };
     double t_draft = 0, t_check = 0, t_ingest = 0, t_keep = 0;
     spec[ns++] = argmax(lg, NV);
+    dflash_lang_reset(d);
+    dflash_lang_note(d, toks, n);
+    int noted = 0;
     t0 = wall_s();
     while (ns < n_gen) {
         const int pos = gpu_pos(g);
@@ -1062,6 +1067,8 @@ static int cmd_dftest(const char * path, const char * draft_path, const char * t
         double t1 = wall_s();
         float conf[16];
         const double tr0 = t1;
+        dflash_lang_note(d, spec + noted, ns - noted);
+        noted = ns;
         dflash_propose(d, blk[0], pos, blk + 1, conf, df_lm, g);
         t_draft += wall_s() - t1;
         const int nr = fixed ? nd : spb_rows(&sb, conf, nd);

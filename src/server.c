@@ -73,12 +73,15 @@ typedef struct {
     dflash *      df;
     int *         df_toks;
     int           df_n, df_cap, df_rows;   // df_rows > 0: a fixed number of drafts per check (Q4M_DF_ROWS)
+    int           df_noted;   // seq[0, df_noted) told to the draft's vocabulary choice (dflash_lang_note)
     spec_budget   dsb;
     float *       df_kept;
 } srv;
 
 // the trunk's output projection for the draft's hidden rows
-static void df_lm(void * ud, const float * h, int T, float * logits) { gpu_lm_rows((gpu_ctx *) ud, h, T, logits); }
+static void df_lm(void * ud, const float * h, int T, int nv, int k, float * vals, int * ids) {
+    gpu_lm_topk((gpu_ctx *) ud, h, T, nv, k, vals, ids);
+}
 
 // reads seq[a, b) into the engine (at positions a..); with block drafts on, the rows in the draft's window before b
 // also go into its context, a chunk at a time (the taps hold one chunk)
@@ -1003,6 +1006,8 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
         while (L < s->df_n && L < n_tok && s->df_toks[L] == seq[L]) L++;
         dflash_truncate(s->df, L);
         s->df_n = L;
+        dflash_lang_reset(s->df);
+        s->df_noted = 0;
     }
     // continue from the longest saved sequence that the prompt starts with
     const int hit = pc_longest(s, seq, n_tok, true);
@@ -1140,6 +1145,8 @@ static void handle_chat(srv * s, int fd, const js_value * req) {
         if (s->df) {
             int dd[16];
             float dc[16];
+            dflash_lang_note(s->df, seq + s->df_noted, n_seq - s->df_noted);
+            s->df_noted = n_seq;
             dflash_propose(s->df, tok, P, dd, dc, df_lm, s->g);
             if (lkn && dd[0] == lkd[0]) {   // a copy draft that starts the same way goes further
                 lk = true;

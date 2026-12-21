@@ -945,17 +945,22 @@ template <typename O> static inline void deq_bf16(device const uchar * row, uint
 }
 
 // 16-element half-chunk decoders for MM_CORE (all 128 threads decode 64 rows x 32 weights in parallel, writing half4/float4)
-static inline void deq16_q8_0(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_q8_0(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + c * 34;
     device const char2 * qs = (device const char2 *) (b + 2 + wh * 16);
     const float d = h2f(b);
     for (int j = 0; j < 4; ++j) {
         const char2 a = qs[2 * j], c2 = qs[2 * j + 1];
-        ((threadgroup half4 *) o)[j] = half4(float4(a.x, a.y, c2.x, c2.y) * d);
+        o[j] = half4(float4(a.x, a.y, c2.x, c2.y) * d);
     }
 }
+static inline void deq16_q8_0(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_q8_0(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
+}
 
-static inline void deq16_iq4_nl(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_iq4_nl(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + c * 18;
     const float d = h2f(b);
     device const uchar2 * q = (device const uchar2 *) (b + 2);
@@ -964,11 +969,16 @@ static inline void deq16_iq4_nl(device const uchar * row, uint c, uint wh, threa
         const uchar2 a = q[2 * j], c2 = q[2 * j + 1];
         const float4 v = float4(kvalues_iq4nl[(a.x >> sh) & 0xf], kvalues_iq4nl[(a.y >> sh) & 0xf],
                                 kvalues_iq4nl[(c2.x >> sh) & 0xf], kvalues_iq4nl[(c2.y >> sh) & 0xf]);
-        ((threadgroup half4 *) o)[j] = half4(v * d);
+        o[j] = half4(v * d);
     }
 }
+static inline void deq16_iq4_nl(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_iq4_nl(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
+}
 
-static inline void deq16_q4_K(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_q4_K(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 144;
     const int j = c % 8;
     uchar sc, m;
@@ -979,11 +989,16 @@ static inline void deq16_q4_K(device const uchar * row, uint c, uint wh, threadg
     for (int l = 0; l < 4; ++l) {
         const uchar2 a = q[2 * l], c2 = q[2 * l + 1];
         const float4 v = float4((a.x >> sh) & 0xF, (a.y >> sh) & 0xF, (c2.x >> sh) & 0xF, (c2.y >> sh) & 0xF);
-        ((threadgroup half4 *) o)[l] = half4(d * v - mn);
+        o[l] = half4(d * v - mn);
     }
 }
+static inline void deq16_q4_K(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_q4_K(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
+}
 
-static inline void deq16_q5_K(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_q5_K(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 176;
     const int j = c % 8;
     uchar sc, m;
@@ -999,11 +1014,16 @@ static inline void deq16_q5_K(device const uchar * row, uint c, uint wh, threadg
                                 float((q[i0 + 1] >> sh) & 0xF) + ((qh[i0 + 1] & u) ? 16.0f : 0.0f),
                                 float((q[i0 + 2] >> sh) & 0xF) + ((qh[i0 + 2] & u) ? 16.0f : 0.0f),
                                 float((q[i0 + 3] >> sh) & 0xF) + ((qh[i0 + 3] & u) ? 16.0f : 0.0f));
-        ((threadgroup half4 *) o)[l] = half4(d * v - mn);
+        o[l] = half4(d * v - mn);
     }
 }
+static inline void deq16_q5_K(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_q5_K(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
+}
 
-static inline void deq16_q6_K(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_q6_K(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 210;
     const int j = c % 8, n = j / 4, qq = j % 4;
     device const ushort * ql = (device const ushort *) (b + 64 * n + (qq & 1) * 32 + wh * 16);
@@ -1014,11 +1034,16 @@ static inline void deq16_q6_K(device const uchar * row, uint c, uint wh, threadg
     for (int l = 0; l < 4; ++l) {
         const uint4 lo = uint4(uchar4(as_type<uchar2>(ql[2 * l]), as_type<uchar2>(ql[2 * l + 1])));
         const uint4 hi = uint4(uchar4(as_type<uchar2>(qh[2 * l]), as_type<uchar2>(qh[2 * l + 1])));
-        ((threadgroup half4 *) o)[l] = half4((float4(((lo >> lsh) & 0xF) | (((hi >> hsh) & 3) << 4)) - 32.0f) * d);
+        o[l] = half4((float4(((lo >> lsh) & 0xF) | (((hi >> hsh) & 3) << 4)) - 32.0f) * d);
     }
 }
+static inline void deq16_q6_K(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_q6_K(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
+}
 
-static inline void deq16_iq3_xxs(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_iq3_xxs(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 98;
     const int ib = c % 8;
     device const ushort * qs = (device const ushort *) (b + 2 + 8 * ib + wh * 4);
@@ -1031,12 +1056,17 @@ static inline void deq16_iq3_xxs(device const uchar * row, uint c, uint wh, thre
         const uint q = qs[ll];
         const float4 v1 = float4(as_type<uchar4>(iq3xxs_grid[q & 0xff]));
         const float4 v2 = float4(as_type<uchar4>(iq3xxs_grid[q >> 8]));
-        ((threadgroup half4 *) o)[2 * ll + 0] = half4(select(v1, -v1, neg4(signs)) * db);
-        ((threadgroup half4 *) o)[2 * ll + 1] = half4(select(v2, -v2, neg4(signs >> 4)) * db);
+        o[2 * ll + 0] = half4(select(v1, -v1, neg4(signs)) * db);
+        o[2 * ll + 1] = half4(select(v2, -v2, neg4(signs >> 4)) * db);
     }
 }
+static inline void deq16_iq3_xxs(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_iq3_xxs(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
+}
 
-static inline void deq16_iq1_m(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_iq1_m(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 56;
     const int ib = c % 8;
     device const uchar * qs = b + 4 * ib + wh * 2;
@@ -1051,12 +1081,17 @@ static inline void deq16_iq1_m(device const uchar * row, uint c, uint wh, thread
         const float delta = (qhb & (ll ? 0x80 : 0x08)) ? -0.125f : 0.125f;
         const float4 v1 = float4(as_type<char4>(iq1s_grid_lo[gi])) + delta;
         const float4 v2 = float4(as_type<char4>(iq1s_grid_hi[gi])) + delta;
-        ((threadgroup half4 *) o)[2 * ll + 0] = half4(v1 * dl);
-        ((threadgroup half4 *) o)[2 * ll + 1] = half4(v2 * dl);
+        o[2 * ll + 0] = half4(v1 * dl);
+        o[2 * ll + 1] = half4(v2 * dl);
     }
 }
+static inline void deq16_iq1_m(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_iq1_m(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
+}
 
-static inline void deq16_iq2_xxs(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_iq2_xxs(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 66;
     const int ib = c % 8;
     device const uchar * p = b + 2 + 8 * ib;
@@ -1068,13 +1103,18 @@ static inline void deq16_iq2_xxs(device const uchar * row, uint c, uint wh, thre
         const uint gi = p[l];
         const float4 v1 = float4(as_type<uchar4>(iq2xxs_grid_lo[gi]));
         const float4 v2 = float4(as_type<uchar4>(iq2xxs_grid_hi[gi]));
-        ((threadgroup half4 *) o)[2 * ll + 0] = half4(select(v1, -v1, neg4(signs)) * db);
-        ((threadgroup half4 *) o)[2 * ll + 1] = half4(select(v2, -v2, neg4(signs >> 4)) * db);
+        o[2 * ll + 0] = half4(select(v1, -v1, neg4(signs)) * db);
+        o[2 * ll + 1] = half4(select(v2, -v2, neg4(signs >> 4)) * db);
     }
+}
+static inline void deq16_iq2_xxs(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_iq2_xxs(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
 }
 
 
-static inline void deq16_iq2_xs(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_iq2_xs(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 74;
     const int ib = c % 8;
     device const ushort * qs = (device const ushort *) (b + 2 + 8 * ib + wh * 4);
@@ -1086,13 +1126,18 @@ static inline void deq16_iq2_xs(device const uchar * row, uint c, uint wh, threa
         const uint gi = q & 511;
         const float4 v1 = float4(as_type<uchar4>(iq2xs_grid_lo[gi]));
         const float4 v2 = float4(as_type<uchar4>(iq2xs_grid_hi[gi]));
-        ((threadgroup half4 *) o)[2 * ll + 0] = half4(select(v1, -v1, neg4(signs)) * db);
-        ((threadgroup half4 *) o)[2 * ll + 1] = half4(select(v2, -v2, neg4(signs >> 4)) * db);
+        o[2 * ll + 0] = half4(select(v1, -v1, neg4(signs)) * db);
+        o[2 * ll + 1] = half4(select(v2, -v2, neg4(signs >> 4)) * db);
     }
+}
+static inline void deq16_iq2_xs(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_iq2_xs(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
 }
 
 
-static inline void deq16_iq2_s(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_iq2_s(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 82;
     const int ib = c % 8;
     device const uchar * qs = b + 2 + 4 * ib + wh * 2;
@@ -1106,13 +1151,18 @@ static inline void deq16_iq2_s(device const uchar * row, uint c, uint wh, thread
         const uint signs = sg[ll];
         const float4 v1 = float4(as_type<uchar4>(iq2s_grid_lo[gi]));
         const float4 v2 = float4(as_type<uchar4>(iq2s_grid_hi[gi]));
-        ((threadgroup half4 *) o)[2 * ll + 0] = half4(select(v1, -v1, neg4(signs)) * db);
-        ((threadgroup half4 *) o)[2 * ll + 1] = half4(select(v2, -v2, neg4(signs >> 4)) * db);
+        o[2 * ll + 0] = half4(select(v1, -v1, neg4(signs)) * db);
+        o[2 * ll + 1] = half4(select(v2, -v2, neg4(signs >> 4)) * db);
     }
+}
+static inline void deq16_iq2_s(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_iq2_s(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
 }
 
 
-static inline void deq16_iq3_s(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_iq3_s(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 110;
     const int ib = c % 8;
     device const ushort * qs = (device const ushort *) (b + 2 + 8 * ib + wh * 4);
@@ -1127,12 +1177,17 @@ static inline void deq16_iq3_s(device const uchar * row, uint c, uint wh, thread
         const float4 v1 = float4(as_type<uchar4>(iq3s_grid[(q & 0xff) | ((qh << (8 - 2 * l)) & 256)]));
         const float4 v2 = float4(as_type<uchar4>(iq3s_grid[(q >> 8) | ((qh << (7 - 2 * l)) & 256)]));
         const uint sl = signs >> (8 * ll);
-        ((threadgroup half4 *) o)[2 * ll + 0] = half4(select(v1, -v1, neg4(sl)) * db);
-        ((threadgroup half4 *) o)[2 * ll + 1] = half4(select(v2, -v2, neg4(sl >> 4)) * db);
+        o[2 * ll + 0] = half4(select(v1, -v1, neg4(sl)) * db);
+        o[2 * ll + 1] = half4(select(v2, -v2, neg4(sl >> 4)) * db);
     }
 }
+static inline void deq16_iq3_s(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_iq3_s(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
+}
 
-static inline void deq16_iq4_xs(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+static inline void deq16_iq4_xs(device const uchar * row, uint c, uint wh, thread half4 * o) {
     device const uchar * b = row + (c / 8) * 136;
     const int ib = c % 8;
     const uint sh = uint(b[2]) | (uint(b[3]) << 8);
@@ -1144,8 +1199,13 @@ static inline void deq16_iq4_xs(device const uchar * row, uint c, uint wh, threa
         const uchar2 a = q[2 * j], c2 = q[2 * j + 1];
         const float4 v = float4(kvalues_iq4nl[(a.x >> s) & 0xf], kvalues_iq4nl[(a.y >> s) & 0xf],
                                 kvalues_iq4nl[(c2.x >> s) & 0xf], kvalues_iq4nl[(c2.y >> s) & 0xf]);
-        ((threadgroup half4 *) o)[j] = half4(v * d);
+        o[j] = half4(v * d);
     }
+}
+static inline void deq16_iq4_xs(device const uchar * row, uint c, uint wh, threadgroup half * o) {
+    half4 t[4];
+    deq16_iq4_xs(row, c, wh, t);
+    for (int l = 0; l < 4; ++l) ((threadgroup half4 *) o)[l] = t[l];
 }
 
 static inline void deq16_f32(device const uchar * row, uint c, uint wh, threadgroup float * o) {
@@ -1226,7 +1286,80 @@ struct mm_tile { uint ent_idx, t0; };
         }                                                                                    \
     }
 
+// The same tile (64 weight rows x 32 tokens, 4 simdgroups) laid out as llama.cpp's kernel_mul_mm: weights half and
+// inputs f32 (MM2_X) in threadgroup memory, each 8x8 block stored whole (64 consecutive values) so every simdgroup_load reads
+// 128 bytes in a row; a thread decodes its 16 weights into registers before the barrier, so the reads of the next
+// step overlap the other simdgroups' products. Quantized weights only (WT half); Q4M_OLD_MM=1 keeps MM_CORE.
+// The fused gate/up kernel stays on MM_GU_CORE: in this layout it took 0.86 ms a prompt token against 0.65.
+#ifndef MM2_XD
+#define MM2_XD float   // input precision in threadgroup memory, dense products (mm_*)
+#endif
+#ifndef MM2_XI
+#define MM2_XI float   // and expert products (mmid_*, mmidt_*)
+#endif
+#define MM2_CORE(T, WB, XROW, YROW, NT, XT)                                                       \
+    threadgroup union {                                                                      \
+        struct { half sa[64 * 32]; XT sb[32 * 32]; } s;                                      \
+        float Cs[32 * 64];                                                                   \
+    } shm;                                                                                   \
+    simdgroup_float8x8 mc[8];                                                                \
+    for (int i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);     \
+    const uint lr0 = tid / 2, wh = tid % 2, r = r0 + lr0;                                    \
+    const uint lr1 = tid / 4, iy = 8 * (tid % 4);                                            \
+    device const uchar * wrow = (WB) + (ulong) min(r, p.ne1 - 1) * p.row_bytes;              \
+    const bool xin = t0 + lr1 < (NT);                                                        \
+    device const float * xrow = xin ? XROW(t0 + lr1) : x;                                    \
+    for (uint k0 = 0; k0 < p.ne0; k0 += 32) {                                                \
+        half4 tw[4];                                                                         \
+        deq16_##T(wrow, k0 / 32, wh, tw);                                                    \
+        if (r >= p.ne1) for (int l = 0; l < 4; ++l) tw[l] = half4(0);                        \
+        float4 xa = 0.0f, xb = 0.0f;                                                         \
+        if (xin) { xa = *(device const float4 *) (xrow + k0 + iy); xb = *(device const float4 *) (xrow + k0 + iy + 4); } \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        for (int i = 0; i < 16; ++i) {                                                       \
+            const uint sx = 2 * wh + i / 8, sy = lr0 / 8, lx = lr0 % 8, ly = i % 8;          \
+            shm.s.sa[64 * (8 * sx + sy) + 8 * ly + lx] = tw[i / 4][i % 4];                   \
+        }                                                                                    \
+        {                                                                                    \
+            const uint sx = tid % 4, sy = lr1 / 8, ly = lr1 % 8;                             \
+            threadgroup vec<XT, 4> * d4 = (threadgroup vec<XT, 4> *) (shm.s.sb + 64 * (4 * sx + sy) + 8 * ly); \
+            d4[0] = vec<XT, 4>(xa); d4[1] = vec<XT, 4>(xb);                                      \
+        }                                                                                    \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        threadgroup const half * lsma = shm.s.sa + 4 * 64 * (sg % 2);                        \
+        threadgroup const XT * lsmb = shm.s.sb + 2 * 64 * (sg / 2);                          \
+        for (int ik = 0; ik < 4; ++ik) {                                                     \
+            simdgroup_half8x8 ma[4];                                                         \
+            simdgroup_matrix<XT, 8, 8> mb[2];                                                \
+            for (int i = 0; i < 4; ++i) simdgroup_load(ma[i], lsma + 64 * i, 8);             \
+            for (int i = 0; i < 2; ++i) simdgroup_load(mb[i], lsmb + 64 * i, 8);             \
+            for (int i = 0; i < 8; ++i) simdgroup_multiply_accumulate(mc[i], mb[i / 4], ma[i % 4], mc[i]); \
+            lsma += 8 * 64;                                                                  \
+            lsmb += 4 * 64;                                                                  \
+        }                                                                                    \
+    }                                                                                        \
+    if (t0 + 32 <= (NT) && r0 + 64 <= p.ne1) {                                               \
+        for (int i = 0; i < 8; ++i)                                                          \
+            simdgroup_store(mc[i], YROW(t0 + 16 * (sg / 2) + 8 * (i / 4)) + r0 + 32 * (sg % 2) + 8 * (i % 4), p.y_stride); \
+    } else {                                                                                 \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        for (int i = 0; i < 8; ++i)                                                          \
+            simdgroup_store(mc[i], shm.Cs + (16 * (sg / 2) + 8 * (i / 4)) * 64 + 32 * (sg % 2) + 8 * (i % 4), 64); \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        for (uint i = tid; i < 32 * 64; i += 128) {                                          \
+            const uint tt = i / 64, rr = i % 64;                                             \
+            if (t0 + tt < (NT) && r0 + rr < p.ne1) YROW(t0 + tt)[r0 + rr] = shm.Cs[i];      \
+        }                                                                                    \
+    }
+
+#ifndef MM_OLD
+#define MM_OLD 0
+#endif
+#if MM_OLD
 #define MM_KERNEL(T) MM_KERNEL_W(T, half)
+#else
+#define MM_KERNEL(T) MM_KERNEL_X(T, MM2_CORE(T, W, MM_XROW_D, MM_YROW_D, p.n_tok, MM2_XD), MM2_CORE(T, WE, MM_XROW_I, MM_YROW_I, e.cnt, MM2_XI))
+#endif
 #define MM_KERNEL_W(T, WT)                                                                       \
 kernel void mm_##T(device const uchar * W [[buffer(0)]],                                     \
                    device const float * x [[buffer(1)]],                                     \
@@ -1268,6 +1401,49 @@ kernel void mmidt_##T(device const uchar * W [[buffer(0)]],                     
     const uint r0 = tg.x * 64, t0 = tl.t0;                                                   \
     device const uchar * WE = W + e.w_off;                                                   \
     MM_CORE(T, WE, MM_XROW_I, MM_YROW_I, e.cnt, WT)                                          \
+}
+
+#define MM_KERNEL_X(T, CORE_D, CORE_I)                                                                         \
+kernel void mm_##T(device const uchar * W [[buffer(0)]],                                     \
+                   device const float * x [[buffer(1)]],                                     \
+                   device float * y [[buffer(2)]],                                           \
+                   constant mm_params & p [[buffer(3)]],                                     \
+                   uint2 tg [[threadgroup_position_in_grid]],                                \
+                   uint tid [[thread_index_in_threadgroup]],                                 \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {                             \
+    const uint r0 = tg.x * 64, t0 = tg.y * 32;                                               \
+    CORE_D                                                                                   \
+}                                                                                            \
+kernel void mmid_##T(device const uchar * W [[buffer(0)]],                                   \
+                     device const float * x [[buffer(1)]],                                   \
+                     device float * y [[buffer(2)]],                                         \
+                     device const mm_entry * ent [[buffer(3)]],                              \
+                     device const uint * ids [[buffer(4)]],                                  \
+                     constant mm_params & p [[buffer(5)]],                                   \
+                     uint3 tg [[threadgroup_position_in_grid]],                              \
+                     uint tid [[thread_index_in_threadgroup]],                               \
+                     uint sg [[simdgroup_index_in_threadgroup]]) {                           \
+    const mm_entry e = ent[tg.z];                                                            \
+    const uint r0 = tg.x * 64, t0 = tg.y * 32;                                               \
+    if (t0 >= e.cnt) return;                                                                 \
+    device const uchar * WE = W + e.w_off;                                                   \
+    CORE_I                                                                                   \
+}                                                                                            \
+kernel void mmidt_##T(device const uchar * W [[buffer(0)]],                                  \
+                      device const float * x [[buffer(1)]],                                  \
+                      device float * y [[buffer(2)]],                                        \
+                      device const mm_entry * ent [[buffer(3)]],                             \
+                      device const uint * ids [[buffer(4)]],                                 \
+                      device const mm_tile * tiles [[buffer(5)]],                            \
+                      constant mm_params & p [[buffer(6)]],                                  \
+                      uint2 tg [[threadgroup_position_in_grid]],                             \
+                      uint tid [[thread_index_in_threadgroup]],                              \
+                      uint sg [[simdgroup_index_in_threadgroup]]) {                          \
+    const mm_tile tl = tiles[tg.y];                                                          \
+    const mm_entry e = ent[tl.ent_idx];                                                      \
+    const uint r0 = tg.x * 64, t0 = tl.t0;                                                   \
+    device const uchar * WE = W + e.w_off;                                                   \
+    CORE_I                                                                                   \
 }
 
 #define MM_XROW_D(t) (x + (ulong) (t) * p.x_stride)
@@ -2561,3 +2737,44 @@ MVM_KERNEL(iq4_xs)
 MVM_KERNEL(f32)
 MVM_KERNEL(f16)
 MVM_KERNEL(bf16)
+
+// ---------------------------------------------------------------------------------------------
+// Top k of rows of logits (the DFlash2 selector's candidates): each threadgroup sorts a chunk of 1024 (value, id)
+// pairs in threadgroup memory, largest value first and the smaller id first on ties (the order the CPU's insertion
+// walk gives), and keeps its first k. Run again on the kept pairs until one chunk is left. Grid (chunks, rows),
+// 512 threads; ids_in = 0: the ids are the positions in the row.
+struct topk_p { uint n, k, in_stride, out_stride, ids_in; };
+#define TOPK_CH 1024
+kernel void topk_pass(device const float * vin [[buffer(0)]], device const int * iin [[buffer(1)]],
+                      device float * vout [[buffer(2)]], device int * iout [[buffer(3)]],
+                      constant topk_p & p [[buffer(4)]],
+                      uint2 cr [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float v[TOPK_CH];
+    threadgroup int id[TOPK_CH];
+    const uint c = cr.x, r = cr.y;
+    for (uint i = tid; i < TOPK_CH; i += 512) {
+        const uint j = c * TOPK_CH + i;
+        if (j < p.n) {
+            v[i] = vin[(ulong) r * p.in_stride + j];
+            id[i] = p.ids_in ? iin[(ulong) r * p.in_stride + j] : int(j);
+        } else {
+            v[i] = -INFINITY;
+            id[i] = INT_MAX;
+        }
+    }
+    for (uint size = 2; size <= TOPK_CH; size <<= 1) {
+        for (uint stride = size / 2; stride > 0; stride >>= 1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint lo = 2 * stride * (tid / stride) + tid % stride, hi = lo + stride;
+            const float a = v[lo], b = v[hi];
+            const int ia = id[lo], ib = id[hi];
+            const bool a_first = a > b || (a == b && ia < ib), down = (lo & size) == 0;
+            if (a_first != down) { v[lo] = b; v[hi] = a; id[lo] = ib; id[hi] = ia; }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < p.k; i += 512) {
+        vout[(ulong) r * p.out_stride + c * p.k + i] = v[i];
+        iout[(ulong) r * p.out_stride + c * p.k + i] = id[i];
+    }
+}

@@ -69,7 +69,8 @@ struct gpu_ctx {
     mtl_buf * idx_raw, * idx_pool;     // per attention layer: raw indexer keys [n_ctx] (Dq half or q8_0), pooled [nbs][Dq] float
     mtl_buf * iscore, * isel, * icnt;  // block scores [T][nbs], selected blocks [T][top_blocks], counts [T]
     uint32_t nbs, top_blocks;
-    int k_idx_prep, k_idx_pool, k_idx_score, k_idx_select, k_attn_merge;
+    int k_idx_prep, k_idx_pool, k_idx_score, k_idx_select, k_attn_merge, k_topk;
+    mtl_buf * tk_v[2], * tk_i[2];   // gpu_lm_topk's passes, made on first use
     mtl_buf * apart;                   // partial attention results [T <= 8][H][splits][D + 2]
     act_layout a;
     glayer L[MAX_LAYERS];
@@ -584,6 +585,7 @@ gpu_ctx * gpu_create(const model * m, int n_ctx, double cache_gb) {
     g->k_idx_score = mtl_kernel("idx_score_b");
     g->k_idx_select = mtl_kernel("idx_select_b");
     g->k_attn_merge = mtl_kernel("attn_merge");
+    g->k_topk = mtl_kernel("topk_pass");
     if (g->k_idx_select < 0 || g->k_attn_merge < 0) return NULL;
     g->apart = mtl_alloc((size_t) ATT_SPLIT_T * hp->n_head * ATT_SPLITS * (hp->head_dim + 2) * 4);
     if (g->k_norm < 0 || g->k_ple_apply < 0 || g->k_copy < 0) return NULL;
@@ -626,6 +628,7 @@ gpu_ctx * gpu_create(const model * m, int n_ctx, double cache_gb) {
 void gpu_free(gpu_ctx * g) {
     if (!g) return;
     for (int i = 0; i < MAX_LAYERS; ++i) ane_free(g->ane[i]);
+    for (int i = 0; i < 2; ++i) { if (g->tk_v[i]) mtl_free(g->tk_v[i]); if (g->tk_i[i]) mtl_free(g->tk_i[i]); }
     mtl_free(g->dense); mtl_free(g->act); mtl_free(g->slots);
     mtl_free(g->gdn_conv); mtl_free(g->gdn_state); mtl_free(g->kv_k); mtl_free(g->kv_v);
     mtl_free(g->ple_hist); mtl_free(g->snap); if (g->taps) mtl_free(g->taps);
@@ -2397,9 +2400,12 @@ const float * gpu_taps(gpu_ctx * g, size_t * stride) {
     return g->taps ? mtl_contents(g->taps) : NULL;
 }
 
-void gpu_lm_rows(gpu_ctx * g, const float * h, int T, float * logits) {
+void gpu_lm_rows(gpu_ctx * g, const float * h, int T, int nv, float * logits) {
     const hparams * hp = &g->m->hp;
     const int n = hp->n_embd;
+    if (nv <= 0 || nv > hp->n_vocab) nv = hp->n_vocab;
+    gw out = g->output;   // the first nv rows of the output matrix
+    out.ne1 = (uint32_t) nv;
     if (T > GPU_VERIFY_ROWS || T > g->T_max) abort();
     static int prof = -1, calls;
     static double t_wall, t_gpu, t_out;
@@ -2407,15 +2413,87 @@ void gpu_lm_rows(gpu_ctx * g, const float * h, int T, float * logits) {
     const double t0 = now_s();
     memcpy((float *) mtl_contents(g->bact) + g->b.mixed, h, (size_t) T * n * sizeof(float));
     mtl_begin();
-    mm(g, &g->output, g->b.mixed, n, g->b.vlogits, hp->n_vocab, (uint32_t) T);
+    mm(g, &out, g->b.mixed, n, g->b.vlogits, (uint32_t) nv, (uint32_t) T);
     const double gt = mtl_end();
     g->st.t_gpu_busy += gt;
     const double t1 = now_s();
-    memcpy(logits, (const float *) mtl_contents(g->bact) + g->b.vlogits, (size_t) T * hp->n_vocab * sizeof(float));
+    memcpy(logits, (const float *) mtl_contents(g->bact) + g->b.vlogits, (size_t) T * nv * sizeof(float));
     if (prof) {   // Q4M_DF_PROF=1: where the vocabulary scores' time goes
         t_wall += now_s() - t0; t_gpu += gt; t_out += now_s() - t1;
         if (++calls % 16 == 0)
             fprintf(stderr, "vocabulary scores per call over %d: %.2f ms, of it GPU %.2f ms, copying out %.2f ms\n", calls,
                     1e3 * t_wall / calls, 1e3 * t_gpu / calls, 1e3 * t_out / calls);
+    }
+}
+
+// the k largest logits of tokens [0, nv) for each of T rows, largest first (smaller id first on ties): vals and
+// ids, k apart. On the CPU by default; Q4M_GPU_TOPK=1 on the GPU (topk_pass: the same candidates, but measured no
+// faster on an M3 Pro, 2026-12-20: the scan of 65536 logits is cheap and the passes cost about what the copy saves);
+// Q4M_TOPK_CHECK=1 does both and counts differences
+#define TOPK_CH 1024
+static void cpu_topk(const float * l, int nv, int k, float * cl, int * cand) {
+    int nc = 0;
+    for (int i = 0; i < nv; ++i) {   // insertion: k is small
+        if (nc == k && l[i] <= cl[nc - 1]) continue;
+        int j = nc < k ? nc++ : nc - 1;
+        while (j > 0 && cl[j - 1] < l[i]) { cl[j] = cl[j - 1]; cand[j] = cand[j - 1]; --j; }
+        cl[j] = l[i];
+        cand[j] = i;
+    }
+}
+
+void gpu_lm_topk(gpu_ctx * g, const float * h, int T, int nv, int k, float * vals, int * ids) {
+    const hparams * hp = &g->m->hp;
+    if (nv <= 0 || nv > hp->n_vocab) nv = hp->n_vocab;
+    static int mode = -1;   // 0 GPU, 1 CPU, 2 both and compare
+    static long checked, differ;
+    if (mode < 0) mode = getenv("Q4M_TOPK_CHECK") ? 2 : getenv("Q4M_GPU_TOPK") ? 0 : 1;
+    if (k < 1 || k > 64 || g->k_topk < 0) mode = 1;
+    float * lg = NULL;
+    if (mode >= 1) {
+        lg = malloc((size_t) T * nv * sizeof(float));
+        gpu_lm_rows(g, h, T, nv, lg);
+        for (int t = 0; t < T; ++t) cpu_topk(lg + (size_t) t * nv, nv, k, vals + (size_t) t * k, ids + (size_t) t * k);
+        if (mode == 1) { free(lg); return; }
+    }
+    const int max_chunks = (hp->n_vocab + TOPK_CH - 1) / TOPK_CH;
+    if (!g->tk_v[0]) {
+        for (int i = 0; i < 2; ++i) {
+            g->tk_v[i] = mtl_alloc((size_t) GPU_VERIFY_ROWS * max_chunks * 64 * sizeof(float));
+            g->tk_i[i] = mtl_alloc((size_t) GPU_VERIFY_ROWS * max_chunks * 64 * sizeof(int));
+        }
+    }
+    const int n = hp->n_embd;
+    if (T > GPU_VERIFY_ROWS || T > g->T_max) abort();
+    gw out = g->output;
+    out.ne1 = (uint32_t) nv;
+    memcpy((float *) mtl_contents(g->bact) + g->b.mixed, h, (size_t) T * n * sizeof(float));
+    mtl_begin();
+    mm(g, &out, g->b.mixed, n, g->b.vlogits, (uint32_t) nv, (uint32_t) T);
+    mtl_arg vin = { g->bact, g->b.vlogits * 4 }, iin = { g->tk_i[1], 0 };
+    uint32_t cnt = (uint32_t) nv, stride = (uint32_t) nv, ids_in = 0;
+    int dst = 0;
+    for (;;) {
+        const uint32_t chunks = (cnt + TOPK_CH - 1) / TOPK_CH;
+        const struct { uint32_t n, k, in_stride, out_stride, ids_in; } p = { cnt, (uint32_t) k, stride, chunks * (uint32_t) k, ids_in };
+        const mtl_arg a[4] = { vin, iin, { g->tk_v[dst], 0 }, { g->tk_i[dst], 0 } };
+        mtl_run2(g->k_topk, a, 4, &p, sizeof(p), chunks, (uint32_t) T, 512);
+        vin = (mtl_arg) { g->tk_v[dst], 0 };
+        iin = (mtl_arg) { g->tk_i[dst], 0 };
+        cnt = stride = chunks * (uint32_t) k;
+        ids_in = 1;
+        if (chunks == 1) break;
+        dst ^= 1;
+    }
+    g->st.t_gpu_busy += mtl_end();
+    float * gv = mode == 2 ? malloc((size_t) T * k * sizeof(float)) : vals;
+    int * gi = mode == 2 ? malloc((size_t) T * k * sizeof(int)) : ids;
+    memcpy(gv, mtl_contents(g->tk_v[dst]), (size_t) T * k * sizeof(float));
+    memcpy(gi, mtl_contents(g->tk_i[dst]), (size_t) T * k * sizeof(int));
+    if (mode == 2) {
+        for (int i = 0; i < T * k; ++i) differ += gi[i] != ids[i] || gv[i] != vals[i];
+        checked += T * k;
+        fprintf(stderr, "topk check: %ld of %ld candidates differ between GPU and CPU\n", differ, checked);
+        free(gv); free(gi); free(lg);
     }
 }

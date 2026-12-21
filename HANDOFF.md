@@ -1,3 +1,88 @@
+## Prompt kernel in llama.cpp's layout (2026-12-20): prompt GPU time -7%, same output
+
+Clean measurement first (server and Open WebUI stopped; with them running the numbers were 5x off): a 4096-token
+prompt of real text (`tokenize` of HANDOFF.md, `Q4M_PP_FILE`) took 12.7 s, of it 11.7 s GPU work and 7.6 s
+expert loading that runs alongside it. So prompt reading is GPU-bound past the first chunk, and reading each
+expert once per prompt (layer by layer instead of chunk by chunk) would save ~1 s at most: not done.
+The matmul tiles ran at 2.4-3.1 TFLOP/s; llama.cpp's `kernel_mul_mm` reaches 3.2-3.9 on this M3 Pro
+(`test-backend-ops perf -o MUL_MAT -b MTL0`, built out of tree). `MM2_CORE` (kernels.metal) takes its layout:
+each 8x8 block of the weight and input tiles stored whole in threadgroup memory, and the 16 weights of a thread
+decoded into registers before the barrier (the `deq16_*` helpers now write registers; the old threadgroup versions
+wrap them). Used by `mm_*`, `mmid_*`, `mmidt_*` for quantized weights; `Q4M_OLD_MM=1` keeps `MM_CORE`.
+- Inputs as half, as llama.cpp does: 3.2-3.6 TFLOP/s, but `batchcheck` went from 4e-3 to 0.09-0.17 (dense products;
+  expert products alone were fine, 6e-3). Inputs stay f32 (`MM2_XD`/`MM2_XI`, compile options).
+- With f32 inputs per stage (ms per prompt token): GDN projections 0.52 -> 0.44, expert down 0.33 -> 0.28, hc mixers
+  0.39 -> 0.33, GDN 0.21 -> 0.17. The fused expert gate/up was slower in this layout (0.86 with half inputs, 3.60
+  with f32: register spill), so it stays on `MM_GU_CORE` (0.63); gate and up apart on `MM2_CORE` gave 0.58, ~1%
+  overall, not taken.
+- Result, alternating runs: GPU 11.30 -> 10.52 s for 4096 tokens (322-326 -> 335-354 tok/s), 2.68 -> 2.48 s for
+  1024 (wall there is set by the first chunk's expert loading). `batchcheck` 3.7-4.3e-3 as before, `mmtest` all ok,
+  decoding the same tokens.
+Left: the fused gate/up kernel (0.63 ms a token, the largest part); f32 inputs keep the tiles at ~2.6-3.4 TFLOP/s.
+
+## DFlash2 block drafts and matrix-unit few-token kernels (2026-12-19/20): drafting now beats plain
+
+**DFlash2** (`src/dflash.c`, `Q4M_DFLASH=1` or a draft path; off by default, on in the installed launchd job):
+Splash's block draft, `~/Models/qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (229 MB, 5 layers, blocks of 8 =
+7 drafts). It reads taps of the trunk's layers 20/24/28/32/36 (`hc_mixed`) into a 2047-cell sliding context and
+scores its drafts with the target's own output matrix (`gpu_lm_rows`); a small selector on the CPU picks each
+draft from the top candidates. In the server it replaces the MTP layer; copy drafting still runs first when its
+first token agrees. The kept rows' taps are copied before `gpu_verify_keep`, since a keep past `rs_rows`
+(`Q4M_DF_KEEP_ROWS`, default 5, ~83 MB a row) reads rows again and overwrites them. The draft's context follows the
+prompt cache: what a new prompt shares with the last sequence stays (`dflash_truncate`).
+
+**Cost budget** (`src/spec_budget.c`, `build/test_budget`): learns check cost = a + b x rows and the chance a draft
+is kept (from the selector's confidence), and checks a draft only while it pays. `Q4M_DF_ROWS=n` fixes the rows.
+Exploration alternates full and single-row checks; the fitted base cost is floored at 10 ms (a negative base made it
+stop drafting).
+
+**Why drafting lost on this Mac, and the fixes.** Each extra check row costs 12-25 ms. Profiled with
+`Q4M_PROF=1 Q4M_NOSTOP_TIMING=1 ./q4m tbench` (every token its own 8 experts): per row ~4.7 ms is routed experts
+(~570 MB of new expert weights a row, already at ~110 GB/s, so a better expert kernel cannot win), ~1.8 ms attention,
+~0.6 ms hc mixers. And the few-token kernels (`mvn_*`) were compute-bound: the 417 MB vocabulary matrix took 4.0 ms
+for 1 row and 12.5 ms for 8 (`./q4m mvbench MODEL TENSOR` times one matrix at 1-8 rows). Fixes, all on the 8x8
+matrix units:
+- `mvm_*` (dense products of 3-8 tokens, >= 1024 output rows; `Q4M_MVM=0` off, `Q4M_MVM=n` smallest token count):
+  each weight decoded once into threadgroup memory, then multiplied for all tokens. 8 rows: vocabulary 12.5 -> 5.8 ms,
+  draft FFN down 0.47 -> 0.15 ms. Below 1024 output rows (hc mixers: 8192 inputs, few outputs) it was slower, one
+  threadgroup per 32 rows. Tried and slower: 16 rows a simdgroup, k steps of 64 or 256, 4 or 8 rows a lane in `mvn`.
+- `attn_bm` now splits cells over threadgroups too (partials for `attn_merge`), so checks use it instead of
+  `attn_b`: attention for 8 rows 14.8 -> 3.6 ms, 4 rows 6.1 -> 1.8 ms. `Q4M_OLD_SPLIT_ATTN=1` keeps `attn_b`.
+- the draft's attention (`df_attn_m` + `df_attn_merge`): the block's 8 rows are the matrix rows, 16 splits of the
+  cells per head. Draft layers 10.4 -> 5.1 ms. `Q4M_DF_OLD_ATTN=1` keeps `df_attn`. `Q4M_DF_CHECK=1` (GPU draft vs
+  the CPU draft): 0.008-0.017 on values of 60-74, the same as before.
+- the draft scores only tokens [0, 65536) while the request's text keeps to them (no more than 3% of its text tokens
+  above; `dflash_lang_note`), else the whole vocabulary. English prose and code kept exactly as many drafts at 65536
+  as with the whole vocabulary; at 32768 fewer. Most Chinese/Japanese and ~25% of Spanish tokens are above 65536, and
+  those requests switch to the whole vocabulary with no loss. Vocabulary scores 6.2 -> 1.9 ms. `Q4M_DF_VOCAB=N` sets
+  the cut, 0 the whole vocabulary always.
+
+A draft round went 29 -> 13 -> 8-9 ms. Measured with `./q4m dftest "$M" "$D" tests/df_code.toks 1314 128`
+(and `tests/df_prose.toks 58`), cost budget, `Q4M_BUDGET_GB=8.5`, alternating runs, same tokens as before every time
+(all runs, MTP too, differ from plain decoding first at token 108: batched vs one-token rounding):
+
+| | plain | DFlash2 |
+|---|---|---|
+| before the matrix-unit kernels | 19.6-20.7 | 20.0-21.0 |
+| with `mvm`, split `attn_bm`, `df_attn_m` | 19.5-21.8 | 24.4-24.8 |
+| plus the short vocabulary (code / prose) | 17.8-24.2 | 23.2-25.7 / 25.4-28.1 |
+
+The last row was taken under swap (5-6 GB used), so plain itself moved 17.8-24.2; per run DFlash2 was 1.15-1.58x
+plain. MTP drafting (`specbench ... 128 2`) also gained from the check kernels: 24.1 -> 26.0 tok/s.
+`Q4M_DF_PROF=1` prints the draft's time by stage every 16 proposals.
+
+Also measured and left off: SLRU expert cache (`Q4M_CACHE_POLICY=slru`) and a reader-thread pool (`Q4M_READERS=n`):
+run-to-run noise was larger than either effect. Memory: with Open WebUI, the VM and other apps open (~8.5 GB) the
+default 11.3 GB budget swaps; benchmarks here used `Q4M_BUDGET_GB=8.5`.
+
+Selector top-k on the GPU (`topk_pass`, `gpu_lm_topk`; `Q4M_GPU_TOPK=1`, off): the same candidates as the CPU's
+(`Q4M_TOPK_CHECK=1`: 0 of 4816 differ) but no faster, so the CPU stays the default. The scan of 65536 logits was
+already ~0.1 ms; the selector's remaining 0.6-2 ms is scoring the 7 x 64 candidates against its tables, read from
+the mapped model file (more on Spanish, whose candidates are high, rarely touched rows).
+
+Left to do: the selector's candidate scoring (above); `mvm` reads at 50-75 GB/s against ~110 for the one-token
+kernels; the hc mixers' small products still use `mvn`.
+
 ## Copy drafting (2026-12-16): code edits 22% faster, same output
 
 When the last 4 tokens (`Q4M_LOOKUP_NGRAM`) appeared earlier in the sequence, what followed them there is drafted
@@ -558,3 +643,5 @@ a long Studio chat ran into the 64k wall instead of compacting.
    **Next:** draft only while the MTP layer is confident (for example stop when its top probability is below ~0.5);
    rejected drafts cost a full check row, so this should help prose most. A check costs 100 ms for 4 tokens against
    ~50 ms for one plain token, so each check needs more than 2 kept tokens to pay off.
+8. Done: **DFlash2 block drafts** with a cost budget and matrix-unit few-token kernels; faster than plain decoding
+   now (see the section at the top). The installed server runs it (`Q4M_DFLASH=1` in its launchd job).

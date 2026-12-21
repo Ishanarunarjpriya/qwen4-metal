@@ -95,7 +95,9 @@ size_t      gpu_state_bytes(const gpu_state * s);
 bool          gpu_set_taps(gpu_ctx * g, const int * layers, int n);   // n = 0 turns them off
 const float * gpu_taps(gpu_ctx * g, size_t * stride);
 // the trunk's output projection on T <= GPU_VERIFY_ROWS rows of n_embd (a draft's hidden rows): logits [T][n_vocab]
-void          gpu_lm_rows(gpu_ctx * g, const float * h, int T, float * logits);
+void          gpu_lm_rows(gpu_ctx * g, const float * h, int T, int nv, float * logits);
+// the k (<= 64) largest of those logits per row, largest first: vals and ids, k apart
+void          gpu_lm_topk(gpu_ctx * g, const float * h, int T, int nv, int k, float * vals, int * ids);   // logits of tokens [0, nv), rows nv apart
 
 // the top token of n logits and its probability
 int gpu_top_prob(const float * lg, int n, float * p);

@@ -36,6 +36,11 @@ struct dflash {
     struct df_gpu * gp; // the GPU version (dflash_gpu below), NULL until first used
     int gpu_state;      // 0 not decided yet, 1 GPU, -1 CPU
     bool check;         // Q4M_DF_CHECK=1: run the CPU version too and compare
+    // drafts come from tokens [0, nv_small) while the request's text keeps to them (no more than 3% of its text
+    // tokens at or above nv_small), else from the whole vocabulary: the low IDs hold English and code (65536 lost
+    // no kept drafts on either), but most CJK and a quarter of Spanish tokens are above. Q4M_DF_VOCAB=0: always whole
+    int nv_full, nv_small, special_from;
+    long n_text, n_high;
     bool prof;          // Q4M_DF_PROF=1: time each stage of a proposal, printed every 16 proposals
     int n_prop;
     double t_emb, t_hid, t_hid_gpu, t_lm, t_sel;
@@ -153,6 +158,20 @@ dflash * dflash_load(const char * path, const model * tm) {
     if (!ok || !d->cpos) { dflash_free(d); return NULL; }
     d->check = getenv("Q4M_DF_CHECK") && getenv("Q4M_DF_CHECK")[0] == '1';
     d->prof = getenv("Q4M_DF_PROF") && getenv("Q4M_DF_PROF")[0] == '1';
+    d->nv_full = tm->hp.n_vocab;
+    d->nv_small = getenv("Q4M_DF_VOCAB") ? atoi(getenv("Q4M_DF_VOCAB")) : 65536;
+    if (d->nv_small <= 0 || d->nv_small > d->nv_full) d->nv_small = d->nv_full;
+    // text tokens: below the first of the control tokens at the end of the vocabulary
+    d->special_from = d->nv_full;
+    const gguf_kv * tt = gguf_find_kv(&tm->file, "tokenizer.ggml.token_type");
+    if (tt && tt->type == GV_ARR && tt->arr_type == GV_I32 && (int) tt->arr_n == d->nv_full) {
+        for (int i = d->nv_full - 1; i >= 0; --i) {
+            int32_t v;
+            memcpy(&v, (const int32_t *) tt->data + i, 4);
+            if (v == 1) break;
+            d->special_from = i;
+        }
+    }
     dflash_reset(d);
     return d;
 }
@@ -625,8 +644,23 @@ void dflash_ingest(dflash * d, const float * taps, size_t tap_stride, int nr, in
     if (!g || d->check) cpu_ingest(d, taps, tap_stride, nr, pos0);
 }
 
+void dflash_lang_reset(dflash * d) { d->n_text = d->n_high = 0; }
+
+void dflash_lang_note(dflash * d, const int * toks, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (toks[i] < 0 || toks[i] >= d->special_from) continue;
+        d->n_text++;
+        d->n_high += toks[i] >= d->nv_small;
+    }
+}
+
+int dflash_vocab(const dflash * d) {
+    return d->nv_small < d->nv_full && d->n_high * 100 <= 3 * d->n_text ? d->nv_small : d->nv_full;
+}
+
 int dflash_propose(dflash * d, int anchor, int pos, int * out, float * conf, dflash_lm_fn lm, void * ud) {
-    const int n = d->n_embd, nd = d->block - 1, NV = d->tm->hp.n_vocab;
+    const int n = d->n_embd, nd = d->block - 1;
+    const int NV = d->nv_small < d->nv_full && d->n_high * 100 <= 3 * d->n_text ? d->nv_small : d->nv_full;
     float * hn = malloc((size_t) nd * n * 4), * hs = malloc((size_t) nd * d->rank * 4);
     const double t0 = df_now();
     if (use_gpu(d)) {
@@ -644,24 +678,18 @@ int dflash_propose(dflash * d, int anchor, int pos, int * out, float * conf, dfl
         matmul(&d->sel_hidden, hn, nd, hs);
     }
     const double t1 = df_now();
-    float * lg = malloc((size_t) nd * NV * 4);
-    lm(ud, hn, nd, lg);
+    const int K = d->top_k < NV ? d->top_k : NV;
+    float * lv = malloc((size_t) nd * K * 4);
+    int * li = malloc((size_t) nd * K * sizeof(int));
+    lm(ud, hn, nd, NV, K, lv, li);
     const double t2 = df_now();
     // the selector's walk: top_k candidates per row, scored by logit + predecessor . hidden . successor
     float * pv = malloc((size_t) d->rank * 4), * sv = malloc((size_t) d->rank * 4);
     int pred = anchor;
     for (int t = 0; t < nd; ++t) {
-        const float * l = lg + (size_t) t * NV;
-        int cand[64];
-        float cl[64];
-        int nc = 0;
-        for (int i = 0; i < NV; ++i) {   // top_k by insertion: k is small
-            if (nc == d->top_k && l[i] <= cl[nc - 1]) continue;
-            int j = nc < d->top_k ? nc++ : nc - 1;
-            while (j > 0 && cl[j - 1] < l[i]) { cl[j] = cl[j - 1]; cand[j] = cand[j - 1]; --j; }
-            cl[j] = l[i];
-            cand[j] = i;
-        }
+        const int * cand = li + (size_t) t * K;
+        const float * cl = lv + (size_t) t * K;
+        const int nc = K;
         dequant_row(d->sel_prev.type, d->sel_prev.data + (uint64_t) pred * d->sel_prev.row_bytes, pv, d->rank);
         for (int r = 0; r < d->rank; ++r) pv[r] *= hs[(size_t) t * d->rank + r];
         int best = 0;
@@ -681,14 +709,14 @@ int dflash_propose(dflash * d, int anchor, int pos, int * out, float * conf, dfl
             conf[t] = 1.0f / z;
         }
     }
-    free(pv); free(sv); free(hn); free(hs); free(lg);
+    free(pv); free(sv); free(hn); free(hs); free(lv); free(li);
     if (d->prof) {
         d->t_hid += t1 - t0; d->t_lm += t2 - t1; d->t_sel += df_now() - t2;
         if (++d->n_prop % 16 == 0) {
             const double k = 1e3 / d->n_prop;
             fprintf(stderr, "dflash time per proposal over %d: draft layers %.2f ms (GPU %.2f, embeddings %.2f), "
-                    "vocabulary scores %.2f ms, selector %.2f ms\n", d->n_prop, d->t_hid * k, d->t_hid_gpu * k,
-                    d->t_emb * k, d->t_lm * k, d->t_sel * k);
+                    "vocabulary scores %.2f ms (now %d tokens), selector %.2f ms\n", d->n_prop, d->t_hid * k,
+                    d->t_hid_gpu * k, d->t_emb * k, d->t_lm * k, NV, d->t_sel * k);
         }
     }
     return nd;

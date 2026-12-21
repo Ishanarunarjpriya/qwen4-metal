@@ -14,7 +14,8 @@
 typedef struct dflash dflash;
 
 // the target's output projection on T rows of n_embd: logits [T][n_vocab]
-typedef void (*dflash_lm_fn)(void * ud, const float * h, int T, float * logits);
+// the k largest logits of tokens [0, nv) for each of T hidden rows, largest first (smaller id first on ties)
+typedef void (*dflash_lm_fn)(void * ud, const float * h, int T, int nv, int k, float * vals, int * ids);
 
 // NULL if the file is not a DFlash2 draft that fits this target
 dflash * dflash_load(const char * path, const model * target);
@@ -33,3 +34,7 @@ void dflash_ingest(dflash * d, const float * taps, size_t tap_stride, int n, int
 // the drafts that follow anchor (at position pos, not yet read by the trunk): writes block - 1 tokens, returns that;
 // conf (optional) gets each draft's confidence: its share of the softmax over the selector's candidates
 int  dflash_propose(dflash * d, int anchor, int pos, int * out, float * conf, dflash_lm_fn lm, void * ud);
+// the request's tokens so far, which decide whether drafts come from the low token IDs (see dflash.c)
+void dflash_lang_reset(dflash * d);
+void dflash_lang_note(dflash * d, const int * toks, int n);
+int  dflash_vocab(const dflash * d);   // tokens [0, n) the next drafts come from

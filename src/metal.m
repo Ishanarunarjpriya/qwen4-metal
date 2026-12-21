@@ -80,7 +80,10 @@ bool mtl_init(mtl_info * info) {
         if (getenv("Q4M_MVM_R")) g_mvm_r = atoi(getenv("Q4M_MVM_R")) == 16 ? 16 : 8;
         if (getenv("Q4M_MVM_K")) { const int k = atoi(getenv("Q4M_MVM_K")); g_mvm_k = k == 64 || k == 256 ? k : 128; }
         const int padw = getenv("Q4M_MVM_PADW") ? atoi(getenv("Q4M_MVM_PADW")) : 0;   // tuning only
-        opt.preprocessorMacros = @{ @"MVM_R" : @(g_mvm_r), @"MVM_K" : @(g_mvm_k), @"MVM_PADW" : @(padw) };
+        const int mm_old = getenv("Q4M_OLD_MM") != NULL;   // the prompt kernels before MM2_CORE (kernels.metal)
+        opt.preprocessorMacros = @{ @"MVM_R" : @(g_mvm_r), @"MVM_K" : @(g_mvm_k), @"MVM_PADW" : @(padw), @"MM_OLD" : @(mm_old),
+                                     @"MM2_XD" : getenv("Q4M_MM2_XD") ? @(getenv("Q4M_MM2_XD")) : @"float",
+                                     @"MM2_XI" : getenv("Q4M_MM2_XI") ? @(getenv("Q4M_MM2_XI")) : @"float" };
         g_lib = [g_dev newLibraryWithSource:src options:opt error:&err];
         if (!g_lib) {
             fprintf(stderr, "metal: kernel compile failed:\n%s\n", err.localizedDescription.UTF8String);

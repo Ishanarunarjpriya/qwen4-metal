@@ -32,6 +32,7 @@ static uint64_t g_dispatches;
 static bool g_mvr_on = true;   // Q4M_NO_MVR=1: one row per simdgroup for q6_K and the iq3 types too
 static bool g_mvn_on = true;   // Q4M_NO_MVN=1: products of <= 8 tokens use the matmul kernels too
 static int  g_mvm_min = 3;     // Q4M_MVM=n: dense products of n..8 tokens use the matrix-unit kernels (0: never)
+static int  g_mvm_r = 8, g_mvm_k = 128;   // Q4M_MVM_R / Q4M_MVM_K: their rows per simdgroup (8, 16) and k step
 static bool g_serial = false;   // Q4M_SERIAL=1: a barrier before every dispatch (to rule out races)
 #define MVN_MAX 8
 static bool g_need_barrier, g_in_group, g_committed;
@@ -76,6 +77,10 @@ bool mtl_init(mtl_info * info) {
         NSString * src = [[NSString alloc] initWithBytes:kernels_full_metal length:kernels_full_metal_len encoding:NSUTF8StringEncoding];
         MTLCompileOptions * opt = [MTLCompileOptions new];
         opt.mathMode = MTLMathModeSafe;
+        if (getenv("Q4M_MVM_R")) g_mvm_r = atoi(getenv("Q4M_MVM_R")) == 16 ? 16 : 8;
+        if (getenv("Q4M_MVM_K")) { const int k = atoi(getenv("Q4M_MVM_K")); g_mvm_k = k == 64 || k == 256 ? k : 128; }
+        const int padw = getenv("Q4M_MVM_PADW") ? atoi(getenv("Q4M_MVM_PADW")) : 0;   // tuning only
+        opt.preprocessorMacros = @{ @"MVM_R" : @(g_mvm_r), @"MVM_K" : @(g_mvm_k), @"MVM_PADW" : @(padw) };
         g_lib = [g_dev newLibraryWithSource:src options:opt error:&err];
         if (!g_lib) {
             fprintf(stderr, "metal: kernel compile failed:\n%s\n", err.localizedDescription.UTF8String);
@@ -312,14 +317,14 @@ bool mtl_matmul(uint32_t wtype, mtl_buf * W, size_t w_off, uint64_t row_bytes, u
                 mtl_buf * x, size_t x_off, uint32_t x_stride, mtl_buf * y, size_t y_off, uint32_t y_stride, uint32_t n_tok) {
     if (wtype >= GT_COUNT || !g_mm[wtype] || ne0 % 32) return false;
     const mm_params p = { ne0, ne1, row_bytes, n_tok, x_stride, y_stride };
-    if (g_mvm_min > 0 && (int) n_tok >= g_mvm_min && n_tok <= MVN_MAX && ne0 % 128 == 0 && ne1 >= 1024 && g_mvm[wtype]) {   // one threadgroup per 32 rows: too few for short outputs
+    if (g_mvm_min > 0 && (int) n_tok >= g_mvm_min && n_tok <= MVN_MAX && ne0 % (uint32_t) g_mvm_k == 0 && ne1 >= 1024 && g_mvm[wtype]) {   // one threadgroup per 32 rows: too few for short outputs
         pre_dispatch();
         [g_enc setComputePipelineState:g_mvm[wtype]];
         [g_enc setBuffer:(__bridge id<MTLBuffer>) W->obj offset:w_off atIndex:0];
         [g_enc setBuffer:(__bridge id<MTLBuffer>) x->obj offset:x_off atIndex:1];
         [g_enc setBuffer:(__bridge id<MTLBuffer>) y->obj offset:y_off atIndex:2];
         [g_enc setBytes:&p length:sizeof(p) atIndex:3];
-        [g_enc dispatchThreadgroups:MTLSizeMake((ne1 + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [g_enc dispatchThreadgroups:MTLSizeMake((ne1 + 4 * g_mvm_r - 1) / (4 * g_mvm_r), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return true;
     }
     if (n_tok <= MVN_MAX && g_mvn_on && mv_shape_ok(wtype, ne0)) {

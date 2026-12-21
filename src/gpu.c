@@ -774,8 +774,10 @@ static void enc_attn_core(gpu_ctx * g, int il, mtl_buf * buf, size_t qg, size_t 
     mtl_run2(g->bk_attn_prep, pa, 8, &p, sizeof(p), hp->n_head + hp->n_head_kv, T, 256);
     const mtl_arg da[8] = { { buf, qr * 4 }, { buf, qg * 4 }, { g->kv_k, cache_off }, { g->kv_v, cache_off }, { buf, ao * 4 },
                             { g->isel, 0 }, { g->icnt, 0 }, { g->apart, 0 } };
-    if (n_split == 1 && hp->head_dim == 256 && hp->n_head == 8 * hp->n_head_kv && g->bk_attn_m >= 0 && !getenv("Q4M_OLD_ATTN"))
-        mtl_run3(g->bk_attn_m, da, 8, &p, sizeof(p), hp->n_head_kv, T, 1, 128);   // matrix units, see attn_bm
+    static int split_bm = -1;   // Q4M_OLD_SPLIT_ATTN=1: split attention (a few tokens) on attn_b as before
+    if (split_bm < 0) split_bm = getenv("Q4M_OLD_SPLIT_ATTN") == NULL;
+    if ((n_split == 1 || split_bm) && hp->head_dim == 256 && hp->n_head == 8 * hp->n_head_kv && g->bk_attn_m >= 0 && !getenv("Q4M_OLD_ATTN"))
+        mtl_run3(g->bk_attn_m, da, 8, &p, sizeof(p), hp->n_head_kv, T, n_split, 128);   // matrix units, see attn_bm
     else
         mtl_run3(g->bk_attn, da, 8, &p, sizeof(p), hp->n_head_kv, T, n_split, 256);
     if (n_split > 1) {

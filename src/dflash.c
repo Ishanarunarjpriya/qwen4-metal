@@ -377,6 +377,8 @@ typedef struct { uint32_t n, groups, x_stride, y_stride, w_stride, has_w, l2, xt
 typedef struct { uint32_t n, T, K, G, gs, side, P, accum; } df_conv_p;
 typedef struct { uint32_t D, nh, stride, pos0; float eps, theta; } df_qk_p;
 typedef struct { uint32_t D, H, Hkv, qs, ks, cells, win, pos; float scale; } df_attn_p;
+typedef struct { uint32_t D, H, Hkv, qs, ks, cells, win, pos, U, n_split; float scale; } df_attnm_p;
+#define DF_ATTN_SPLITS 16   // df_attn_m: splits of the cells, each a threadgroup per head
 typedef struct { uint32_t n, rows, xs, ys; } df_copy_p;
 typedef struct { uint32_t ks, rows, cells, pos0; } df_store_p;
 
@@ -384,13 +386,13 @@ typedef struct { uint32_t ks, rows, cells, pos0; } df_store_p;
 #define DF_ATTN_MAX 2080
 
 struct df_gpu {
-    mtl_buf * w, * act, * ring, * cpos;
+    mtl_buf * w, * act, * ring, * cpos, * apart;
     dgw fc, enc_norm, out_norm, sel_hidden;
     dg_layer L[DF_MAX_LAYERS];
     // activation offsets in floats
     size_t h, xn, x1, dyn, q, k, v, ao, o, fg, fu, hn, hs, cat, hc, ik, iv;
     size_t ring_layer;   // floats per layer: keys then values, cells x kd each
-    int k_norm, k_conv, k_qk, k_attn, k_copy2d, k_store, k_swiglu;
+    int k_norm, k_conv, k_qk, k_attn, k_copy2d, k_store, k_swiglu, k_attn_m, k_attn_merge;
 };
 
 static size_t g_wpos;
@@ -452,6 +454,12 @@ static bool gpu_init(dflash * d) {
     gp->k_conv = mtl_kernel("df_conv");
     gp->k_qk = mtl_kernel("df_qk");
     gp->k_attn = mtl_kernel("df_attn");
+    // the matrix-unit attention (D = 128, blocks of 8): Q4M_DF_OLD_ATTN=1 keeps df_attn
+    gp->k_attn_m = d->head_dim == 128 && d->block == 8 && !getenv("Q4M_DF_OLD_ATTN") ? mtl_kernel("df_attn_m") : -1;
+    gp->k_attn_merge = gp->k_attn_m >= 0 ? mtl_kernel("df_attn_merge") : -1;
+    if (gp->k_attn_m >= 0 && gp->k_attn_merge >= 0)
+        gp->apart = mtl_alloc((size_t) B * d->n_head * DF_ATTN_SPLITS * (d->head_dim + 2) * 4);
+    if (!gp->apart) gp->k_attn_m = -1;
     gp->k_copy2d = mtl_kernel("df_copy2d");
     gp->k_store = mtl_kernel("df_store");
     gp->k_swiglu = mtl_kernel("swiglu");
@@ -482,6 +490,7 @@ static void gpu_free_d(dflash * d) {
     if (gp->act) mtl_free(gp->act);
     if (gp->ring) mtl_free(gp->ring);
     if (gp->cpos) mtl_free(gp->cpos);
+    if (gp->apart) mtl_free(gp->apart);
     free(gp);
     d->gp = NULL;
 }
@@ -575,7 +584,15 @@ static void gpu_hidden(dflash * d, int anchor, int pos, float * hn, float * hs) 
         const df_attn_p ap = { D, H, Hkv, H * D, Hkv * D, (uint32_t) cells, (uint32_t) d->win, (uint32_t) pos, 1.0f / sqrtf((float) D) };
         const mtl_arg aa[7] = { DA(d, gp->q), { gp->ring, rl * 4 }, { gp->ring, (rl + (size_t) cells * Hkv * D) * 4 },
                                 DA(d, gp->k), DA(d, gp->v), { gp->cpos, 0 }, DA(d, gp->ao) };
-        mtl_run2(gp->k_attn, aa, 7, &ap, sizeof(ap), H, U, 128);
+        if (gp->k_attn_m >= 0) {
+            const df_attnm_p am = { D, H, Hkv, H * D, Hkv * D, (uint32_t) cells, (uint32_t) d->win, (uint32_t) pos, U, DF_ATTN_SPLITS, ap.scale };
+            const mtl_arg am_a[8] = { aa[0], aa[1], aa[2], aa[3], aa[4], aa[5], aa[6], { gp->apart, 0 } };
+            mtl_run2(gp->k_attn_m, am_a, 8, &am, sizeof(am), H, DF_ATTN_SPLITS, 128);
+            const mtl_arg mg[2] = { { gp->apart, 0 }, aa[6] };
+            mtl_run2(gp->k_attn_merge, mg, 2, &am, sizeof(am), H, U, 32);
+        } else {
+            mtl_run2(gp->k_attn, aa, 7, &ap, sizeof(ap), H, U, 128);
+        }
         g_mm(d, &L->wo, gp->ao, gp->o, U);
         g_conv(d, gp->o, gp->dyn, &L->attn_conv_base, 1, gp->h, true, U);
 

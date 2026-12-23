@@ -1,3 +1,27 @@
+## Short prompts load only the experts they probably need (2026-12-22): 128-512 tokens 17-31% less time
+
+A chunk of T >= 64 loaded all 256 experts of every layer, so a short prompt (a tool result) cost about as much as
+a 1024-token one. `Q4M_PPTIME=1` now prints the experts used a layer: 131 at 128 tokens, 153 at 256, 176 at 512,
+193 at 1024. For 64 <= T <= `Q4M_GUESS_T` (default 512, 0 = off) `guess_experts` (gpu.c) applies the next layer's
+router to this layer's FFN input, takes the top `Q4M_GUESS_K` (8) a row and loads only those while the GPU works;
+`b_route` loads the ones it missed (~1,000-1,130 of 5,200-7,000 used cold). Layer 0 is loaded after routing.
+8.5 GB budget, means of 3 alternating cold runs (one process each):
+
+    tokens   all 256   guessed
+    128      2.99 s    2.13 s
+    256      3.13 s    2.17 s
+    512      3.28 s    2.73 s
+    1024     3.58 s    3.71 s   (so the limit is 512)
+
+- After 4096 tokens of context (2 runs each): 150 tokens 1.86 -> 1.25 s; 400 tokens 2.23/3.47 -> 2.36/1.72 s (noisy);
+  850 tokens 2.76 -> 2.92 s.
+- Top 12 a row: fewer late loads (~650) but slower than 8 at 256 and 512 tokens.
+- 80 tokens generated after 150- and 400-token prompts: same text, 5-8% fewer cache misses. `batchcheck` as before.
+- `ensure_plan` in MRU mode first marks the wanted experts that are resident, so a miss cannot evict one of them.
+  4096 tokens: no difference beyond noise.
+- `MM2_CORE` against `Q4M_OLD_MM=1` at 1024 tokens, 5 runs each: GPU 2.58 against 2.78 s, wall 3.67 against 3.58 s
+  (runs overlap): no gain there, the wall time is set by expert loading.
+
 ## Prompt kernel in llama.cpp's layout (2026-12-20): prompt GPU time -7%, same output
 
 Clean measurement first (server and Open WebUI stopped; with them running the numbers were 5x off): a 4096-token

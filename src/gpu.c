@@ -1036,6 +1036,13 @@ static void slru_promote(gpu_ctx * g, int s) {
 static int ensure_plan(gpu_ctx * g, int il, const int * eid, int n, int * out_slot, bool prefetch, int * miss_e, int * miss_s) {
     const int NE = g->m->hp.n_expert;
     int n_miss = 0;
+    // most recently used goes first below: keep the wanted experts already here (just guessed, so the most recent)
+    // from being given away to a miss earlier in the list
+    if (g->evict_mru)
+        for (int k = 0; k < n; ++k) {
+            const int s = g->slot_of[il * NE + eid[k]];
+            if (s >= 0) g->last_use[s] = g->tick;
+        }
     for (int k = 0; k < n; ++k) {
         const int key = il * NE + eid[k];
         int s = g->slot_of[key];
@@ -1160,6 +1167,40 @@ static void prefetch_async(gpu_ctx * g, int il, const float * X, int n_rows) {
         load_experts_raw(g, g->pend_il, g->pend_e, g->pend_s, g->pend_n);
     });
 }
+
+// Short prompt chunks (64 <= T <= Q4M_GUESS_T, default 512, 0 = off; at 1024 it is no faster): load the experts layer il probably needs instead
+// of all 256. The guess is prefetch_async's, over every row: layer il's router on the rows of the FFN input before
+// it, top Q4M_GUESS_K (default 8) a row. b_route loads what the guess missed, so only the loading changes.
+static uint32_t guess_max_t(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("Q4M_GUESS_T") ? atoi(getenv("Q4M_GUESS_T")) : 512;
+    return v > 0 ? (uint32_t) v : 0;
+}
+
+// fills want (room for 256) and returns how many
+static int guess_experts(gpu_ctx * g, int il, const float * X, uint32_t T, int * want) {
+    const int NE = g->m->hp.n_expert, n = g->m->hp.n_embd;
+    static int K = -1;
+    if (K < 0) {
+        K = getenv("Q4M_GUESS_K") ? atoi(getenv("Q4M_GUESS_K")) : 8;
+        K = K < 1 ? 1 : K > 16 ? 16 : K;
+    }
+    int nw = 0;
+    float * lg = malloc((size_t) T * NE * sizeof(float));
+    if (!lg) return 0;   // no guess: b_route loads them all
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int) T, NE, n, 1.0f, X, n, g->m->layers[il].router, n, 0.0f, lg, NE);
+    bool seen[256] = { false };
+    for (uint32_t t = 0; t < T; ++t) {
+        int sel[16];
+        float w[16];
+        top_k(lg + (size_t) t * NE, NE, K, sel, w);
+        for (int k = 0; k < K; ++k) seen[sel[k]] = true;
+    }
+    free(lg);
+    for (int e = 0; e < NE; ++e) if (seen[e]) want[nw++] = e;
+    return nw;
+}
+
 static int g_prefetch_on = -1;
 static bool prefetch_on(void) {
     if (g_prefetch_on < 0) g_prefetch_on = !(getenv("Q4M_PREFETCH") && !strcmp(getenv("Q4M_PREFETCH"), "0"));
@@ -1840,7 +1881,9 @@ static void forward_chunk(gpu_ctx * g, const int * toks, uint32_t T, float * log
     const double ts0 = now_s();
     mtp_stage_prev(g);
     g->evict_mru = T >= 64;
-    if (T >= 64 && hp->n_layer > 0 && hp->n_expert <= 256) {
+    const bool guess = T >= 64 && T <= guess_max_t();   // layer 0 has no layer before it: b_route loads its experts
+    const gpu_stats sg0 = g->st;
+    if (T >= 64 && !guess && hp->n_layer > 0 && hp->n_expert <= 256) {
         pend_wait(g);
         int all[256];
         for (int e = 0; e < hp->n_expert; ++e) all[e] = e;
@@ -1885,7 +1928,7 @@ static void forward_chunk(gpu_ctx * g, const int * toks, uint32_t T, float * log
     mtl_prof_enable(getenv("Q4M_PROF") != NULL);   // Q4M_PROF: GPU time by part (ppbench prints it)
     double t_pend = 0, t_route = 0, t_enc = 0, t_endw = 0, t_g0 = g->st.t_gpu_busy;
     const uint64_t ev0 = g->ev;
-    int n_used = 0;
+    int n_used = 0, sum_used = 0;
     uint32_t max_cnt = 0;
     const double t0 = now_s();
     double t_cpu = 0;
@@ -1908,11 +1951,14 @@ static void forward_chunk(gpu_ctx * g, const int * toks, uint32_t T, float * log
         const double t2 = now_s();
         n_used = b_route(g, il, T, &max_cnt);
         t_route += now_s() - t2;
-        // a big chunk uses most of a layer's experts: load all of the next layer's while the GPU works
+        sum_used += n_used;
+        // a big chunk uses most of a layer's experts: load all of the next layer's while the GPU works (a short one:
+        // only the guessed ones)
         if (T >= 64 && il + 1 < hp->n_layer && hp->n_expert <= 256) {
-            int all[256];
-            for (int e = 0; e < hp->n_expert; ++e) all[e] = e;
-            g->pend_n = ensure_plan(g, il + 1, all, hp->n_expert, NULL, true, g->pend_e, g->pend_s);
+            int all[256], n_all = hp->n_expert;
+            if (guess) n_all = guess_experts(g, il + 1, (const float *) mtl_contents(g->bact) + g->b.mixed, T, all);
+            else for (int e = 0; e < hp->n_expert; ++e) all[e] = e;
+            g->pend_n = ensure_plan(g, il + 1, all, n_all, NULL, true, g->pend_e, g->pend_s);
             g->pend_il = il + 1;
             if (g->pend_n) {
                 dispatch_group_async(g->pend, g->pend_q, ^{
@@ -1927,6 +1973,10 @@ static void forward_chunk(gpu_ctx * g, const int * toks, uint32_t T, float * log
     g->evict_mru = false;
     mtl_prof_enable(false);
     dispatch_group_wait(g->stage, DISPATCH_TIME_FOREVER);   // the next chunk's inputs must be done before the swap
+    if (getenv("Q4M_PPTIME"))
+        fprintf(stderr, "chunk %u: %.0f of %d experts used a layer, %llu loaded ahead, %llu loaded late\n", T,
+                (double) sum_used / hp->n_layer, hp->n_expert, (unsigned long long) (g->st.prefetch_loads - sg0.prefetch_loads),
+                (unsigned long long) (g->st.misses - sg0.misses));
     if (getenv("Q4M_PPTIME"))
         fprintf(stderr, "chunk %u: wall %.2f s, inputs %.2f s, encode %.2f s, waiting for loads %.2f s, routing+loads %.2f s, in mtl_end %.2f s of which gpu %.2f s\n", T,
                 now_s() - ts0, t_stage, t_enc, t_pend, t_route, t_endw, g->st.t_gpu_busy - t_g0);

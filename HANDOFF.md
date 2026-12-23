@@ -1,3 +1,30 @@
+## Fused gate/up in the `MM2_CORE` layout, engram in three passes (2026-12-23): prompt GPU time -3-5%
+
+`MM_GU2_CORE`: a threadgroup does 32 rows of gate and the same 32 rows of up, one half per simdgroup pair, so each
+simdgroup keeps 8 accumulators like a plain product (16 is what spilled in the first port), and 8 KB of threadgroup
+memory. One threadgroup per 32 rows (`g_gu_rows` in metal.m). `Q4M_OLD_GU=1` keeps `MM_GU_CORE`.
+- Alone (`Q4M_MMTEST_T=256 mmtest`, new `gu` lines: checked against the CPU): mostly 2.6-3.0 -> 3.0-3.5 TFLOP/s.
+- 2048 tokens, 3 alternating pairs: part E 0.64 -> 0.58-0.59 ms a token, GPU 5.26-5.28 -> 5.12-5.14 s.
+- 4096 tokens, 2 pairs (with the engram change): GPU 10.84/11.08 -> 10.56/10.54 s, wall 12.47/12.60 -> 11.71/11.92 s
+  (325-329 -> 344-350 tok/s). Expert loading varies between runs, so trust the GPU numbers more than the wall ones.
+
+`ple_scale_b`, `ple_conv_b`, `ple_hist_b` replace `ple_apply_b` (4 threadgroups, token by token): rms scales, then
+the conv for every token and channel, then the history and the rollback snapshots. `Q4M_OLD_PLE=1` for the old one.
+- Part p now holds only this step (the products before it are booked to o): 0.01 -> under 0.005 ms a prompt token;
+  passes of 1-6 rows 0.04-0.09 -> 0.02 ms (of 30-60). No visible effect on speed.
+- Engram history dumped after each prompt chunk and rollback of a 34-check `dftest`: equal to the old kernel's within
+  7e-7 (two runs of the old one: 4e-7; one record in each comparison had no counterpart, a check kept other rows).
+- `dftest` on df_code: drafted text identical, but plain decoding now takes another word at token 20, a tie
+  (18211 against 6326, gap 0.002 of 17.2). So "same tokens as plain" fails there at 20 instead of 58.
+
+## One-token GDN step on `gdn_step_r` (2026-12-22): 1.17 -> 0.78 ms a token
+
+`enc_gdn` ran `gdn_step`, which reads and writes the state twice a token (2 MB a layer, 30 layers). It now runs the
+many-token kernel `gdn_step_r` with T = 1 (S == 128; `Q4M_OLD_GDN=1` for the old one, as in the many-token path).
+`Q4M_PROF=1 Q4M_NOSTOP_TIMING=1 gpugen`, 4 alternating pairs: part S 1.15-1.18 -> 0.77-0.80 ms. That is under 1% of a
+token (~46-50 ms), below the run-to-run noise of whole-reply speed. Same text over 60 tokens; `gpucheck` and
+`batchcheck` pass. Checks of 2 or more rows already used `gdn_step_r`, so with drafting on the gain is smaller still.
+
 ## Server memory: sized to what is free, then locked (2026-12-22)
 
 The server used the same budget (11.3 GB) however full the Mac was, and between requests macOS compressed or swapped
@@ -5,7 +32,8 @@ The server used the same budget (11.3 GB) however full the Mac was, and between 
 `Q4M_CACHE_GB` keep their sizing (an explicit budget is still locked).
 - **Sizing** (`cmd_serve`): total = min(11.3 GB, available - `GPU_MEM_RESERVE_GB` (1)), at least `SERVE_MIN_GB` (7.5).
   Available (`gpu_mem_available_gb`) = free + file-backed + purgeable pages. Read by sysctl: `host_statistics64` gave
-  old numbers when asked often. `Q4M_HOLD_GB=n` leaves n GB more to other apps; `./q4m budget` prints it.
+  old numbers when asked often. The installed job sets `Q4M_BUDGET_GB=9.96` (11.4 GB in all, the owner's choice), so
+  there the sizing is off and only the lock looks at free memory. `Q4M_HOLD_GB=n` leaves n GB more to other apps; `./q4m budget` prints it.
 - **Locking** (`gpu_lock_start`, `Q4M_LOCK=0` off): `mlock` of the dense weights and the expert cache on a background
   queue, 256 MB at a time, only while 1 GB stays available. Unlocked at critical memory pressure, or at a warning while
   no request runs; a later request locks again when pressure is normal and there is room. `Q4M_LOCK_TEST=1` makes
@@ -60,7 +88,7 @@ wrap them). Used by `mm_*`, `mmid_*`, `mmidt_*` for quantized weights; `Q4M_OLD_
 - Result, alternating runs: GPU 11.30 -> 10.52 s for 4096 tokens (322-326 -> 335-354 tok/s), 2.68 -> 2.48 s for
   1024 (wall there is set by the first chunk's expert loading). `batchcheck` 3.7-4.3e-3 as before, `mmtest` all ok,
   decoding the same tokens.
-Left: the fused gate/up kernel (0.63 ms a token, the largest part); f32 inputs keep the tiles at ~2.6-3.4 TFLOP/s.
+(The fused gate/up kernel was redone on 2026-12-23, above.) f32 inputs keep the tiles at ~2.6-3.4 TFLOP/s.
 
 ## DFlash2 block drafts and matrix-unit few-token kernels (2026-12-19/20): drafting now beats plain
 
@@ -654,9 +682,8 @@ a long Studio chat ran into the 64k wall instead of compacting.
 5. **Faster prompt reading**: GPU time is 4.2–4.5 ms per prompt token and is not the MMA precision — half tiles
    (`threadgroup half` + `simdgroup_half8x8`, float accumulate) gave only 4% (213 vs 205 tok/s) and `mmtest`
    rel.err went from 8e-7 to 2.8e-4 (limit 1e-4), so it was reverted. The same for a 64-k pass (142 tok/s) and a
-   padded shared stride of 40 (191 tok/s). The dequant is the suspect: it runs on 1 of the 4 simdgroups. Next try:
-   split one 32-value decode over 4 threads (needs per-slice decode helpers for each quant type) so all 128 threads
-   dequantize.
+   padded shared stride of 40 (191 tok/s). The dequant was the suspect: it ran on 1 of the 4 simdgroups then. Done since:
+   all 128 threads dequantize (`deq16_*`, 16 values each; `MM2_CORE` and `MM_GU2_CORE` build on it).
 6. **Cold start of a new question** (measured: 1–2.5 s when the model's pages are in RAM, 4.5–7 s when they are
    not; RAM is 19.3 GB, the model 14 GB, so the file cannot stay resident). Load the next layer's experts faster or
    keep the most common ones resident; the log line's `[gpu …, loading …]` shows which side the time goes.

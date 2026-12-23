@@ -673,6 +673,32 @@ static int cmd_mmtest(const char * path) {
             rel = sqrt(num / (den > 0 ? den : 1));
             printf("mmid %-8s %-32s 3 experts, %2u pairs        rel.err %.1e %s\n", gtype_name(t), best->name, NT, rel, rel < tol ? "ok" : "FAIL");
             fails += rel >= tol;
+            // the fused gate/up product: expert 5 as gate, expert 17 as up, silu(gate) * up
+            const size_t og = (size_t) 5 * rows * rb, ou = (size_t) 17 * rows * rb;
+            mtl_begin();
+            const bool fused = mtl_matmul_gu(t, W, og, W, ou, rb, ne0, rows, x, 0, ne0, y, 0, rows, NT);
+            mtl_end();
+            if (fused) {
+                num = den = 0;
+                float up[16384];
+                for (uint32_t r = 0; r < rows; r += 11) {
+                    dequant_row(t, best->data + og + (uint64_t) r * rb, row, ne0);
+                    dequant_row(t, best->data + ou + (uint64_t) r * rb, up, ne0);
+                    for (uint32_t tk = 0; tk < NT; tk += NT > 16 ? 5 : 1) {
+                        double a = 0, b = 0;
+                        for (uint32_t i = 0; i < ne0; ++i) { const double v = xv[(size_t) tk * ne0 + i]; a += row[i] * v; b += up[i] * v; }
+                        const double ref = a / (1.0 + exp(-a)) * b, d = yv[(size_t) tk * rows + r] - ref;
+                        num += d * d; den += ref * ref;
+                    }
+                }
+                rel = sqrt(num / (den > 0 ? den : 1));
+                mtl_begin();
+                for (int i = 0; i < 40; ++i) mtl_matmul_gu(t, W, og, W, ou, rb, ne0, rows, x, 0, ne0, y, 0, rows, NT);
+                sec = mtl_end() / 40;
+                printf("gu   %-8s %-32s gate and up, %2u tok        rel.err %.1e %s  %6.1f us  %6.2f TFLOP/s\n", gtype_name(t), best->name,
+                       NT, rel, rel < tol ? "ok  " : "FAIL", sec * 1e6, 4.0 * ne0 * rows * NT / sec / 1e12);
+                fails += rel >= tol;
+            }
             mtl_free(eb); mtl_free(ib);
         }
         mtl_free(W); mtl_free(x); mtl_free(y);

@@ -35,6 +35,7 @@ static int  g_mvm_min = 3;     // Q4M_MVM=n: dense products of n..8 tokens use t
 static int  g_mvm_r = 8, g_mvm_k = 128;   // Q4M_MVM_R / Q4M_MVM_K: their rows per simdgroup (8, 16) and k step
 static bool g_serial = false;   // Q4M_SERIAL=1: a barrier before every dispatch (to rule out races)
 #define MVN_MAX 8
+static uint32_t g_gu_rows = 32;   // weight rows a threadgroup of the fused gate/up kernel covers (MM_GU_ROWS)
 static bool g_need_barrier, g_in_group, g_committed;
 
 uint64_t mtl_dispatch_count(void) { return g_dispatches; }
@@ -81,7 +82,9 @@ bool mtl_init(mtl_info * info) {
         if (getenv("Q4M_MVM_K")) { const int k = atoi(getenv("Q4M_MVM_K")); g_mvm_k = k == 64 || k == 256 ? k : 128; }
         const int padw = getenv("Q4M_MVM_PADW") ? atoi(getenv("Q4M_MVM_PADW")) : 0;   // tuning only
         const int mm_old = getenv("Q4M_OLD_MM") != NULL;   // the prompt kernels before MM2_CORE (kernels.metal)
-        opt.preprocessorMacros = @{ @"MVM_R" : @(g_mvm_r), @"MVM_K" : @(g_mvm_k), @"MVM_PADW" : @(padw), @"MM_OLD" : @(mm_old),
+        const int gu_old = getenv("Q4M_OLD_GU") != NULL;   // the fused gate/up kernel before MM_GU2_CORE
+        g_gu_rows = gu_old ? 64 : 32;
+        opt.preprocessorMacros = @{ @"MVM_R" : @(g_mvm_r), @"MVM_K" : @(g_mvm_k), @"MVM_PADW" : @(padw), @"MM_OLD" : @(mm_old), @"GU_OLD" : @(gu_old),
                                      @"MM2_XD" : getenv("Q4M_MM2_XD") ? @(getenv("Q4M_MM2_XD")) : @"float",
                                      @"MM2_XI" : getenv("Q4M_MM2_XI") ? @(getenv("Q4M_MM2_XI")) : @"float" };
         g_lib = [g_dev newLibraryWithSource:src options:opt error:&err];
@@ -402,7 +405,7 @@ bool mtl_matmul_gu(uint32_t wtype, mtl_buf * Wg, size_t wg_off, mtl_buf * Wu, si
     [g_enc setBuffer:(__bridge id<MTLBuffer>) x->obj offset:x_off atIndex:2];
     [g_enc setBuffer:(__bridge id<MTLBuffer>) y->obj offset:y_off atIndex:3];
     [g_enc setBytes:&p length:sizeof(p) atIndex:4];
-    [g_enc dispatchThreadgroups:MTLSizeMake((ne1 + 63) / 64, (n_tok + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [g_enc dispatchThreadgroups:MTLSizeMake((ne1 + g_gu_rows - 1) / g_gu_rows, (n_tok + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     return true;
 }
 
@@ -422,7 +425,7 @@ bool mtl_matmul_id_tiles_gu(uint32_t wtype, mtl_buf * W, uint64_t row_bytes, uin
     [g_enc setBuffer:(__bridge id<MTLBuffer>) tiles->obj offset:tiles_off atIndex:5];
     [g_enc setBytes:&p length:sizeof(p) atIndex:6];
     [g_enc setBytes:&ent_stride length:sizeof(ent_stride) atIndex:7];
-    [g_enc dispatchThreadgroups:MTLSizeMake((ne1 + 63) / 64, n_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [g_enc dispatchThreadgroups:MTLSizeMake((ne1 + g_gu_rows - 1) / g_gu_rows, n_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     return true;
 }
 

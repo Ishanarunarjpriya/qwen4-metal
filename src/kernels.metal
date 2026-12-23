@@ -1290,7 +1290,6 @@ struct mm_tile { uint ent_idx, t0; };
 // inputs f32 (MM2_X) in threadgroup memory, each 8x8 block stored whole (64 consecutive values) so every simdgroup_load reads
 // 128 bytes in a row; a thread decodes its 16 weights into registers before the barrier, so the reads of the next
 // step overlap the other simdgroups' products. Quantized weights only (WT half); Q4M_OLD_MM=1 keeps MM_CORE.
-// The fused gate/up kernel stays on MM_GU_CORE: in this layout it took 0.86 ms a prompt token against 0.65.
 #ifndef MM2_XD
 #define MM2_XD float   // input precision in threadgroup memory, dense products (mm_*)
 #endif
@@ -1507,6 +1506,69 @@ kernel void mmidt_##T(device const uchar * W [[buffer(0)]],                     
         if (t0 + tt < (NT) && r0 + rr < p.ne1) YROW(t0 + tt)[r0 + rr] = silu(shm.c.Cg[i]) * shm.c.Cu[i]; \
     }
 
+// The same product in MM2_CORE's layout: a threadgroup does 32 rows of gate (rows 0-31 of the weight tile, the even
+// simdgroups) and the same 32 rows of up (rows 32-63, the odd ones), so each simdgroup keeps 8 accumulators like a
+// plain product instead of 16. Needs one threadgroup per MM_GU_ROWS rows. Q4M_OLD_GU=1 keeps MM_GU_CORE.
+#define MM_GU2_CORE(T, WG, WU, XROW, YROW, NT)                                               \
+    threadgroup union {                                                                      \
+        struct { half sa[64 * 32]; float sb[32 * 32]; } s;                                   \
+        float Cs[32 * 64];                                                                   \
+    } shm;                                                                                   \
+    simdgroup_float8x8 mc[8];                                                                \
+    for (int i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);     \
+    const uint lr0 = tid / 2, wh = tid % 2, r = r0 + lr0 % 32;                               \
+    const uint lr1 = tid / 4, iy = 8 * (tid % 4);                                            \
+    device const uchar * wrow = (lr0 < 32 ? (WG) : (WU)) + (ulong) min(r, p.ne1 - 1) * p.row_bytes;\
+    const bool xin = t0 + lr1 < (NT);                                                        \
+    device const float * xrow = xin ? XROW(t0 + lr1) : x;                                    \
+    for (uint k0 = 0; k0 < p.ne0; k0 += 32) {                                                \
+        half4 tw[4];                                                                         \
+        deq16_##T(wrow, k0 / 32, wh, tw);                                                    \
+        float4 xa = 0.0f, xb = 0.0f;                                                         \
+        if (xin) { xa = *(device const float4 *) (xrow + k0 + iy); xb = *(device const float4 *) (xrow + k0 + iy + 4); }\
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        for (int i = 0; i < 16; ++i) {                                                       \
+            const uint sx = 2 * wh + i / 8, sy = lr0 / 8, lx = lr0 % 8, ly = i % 8;          \
+            shm.s.sa[64 * (8 * sx + sy) + 8 * ly + lx] = tw[i / 4][i % 4];                   \
+        }                                                                                    \
+        {                                                                                    \
+            const uint sx = tid % 4, sy = lr1 / 8, ly = lr1 % 8;                             \
+            threadgroup float4 * d4 = (threadgroup float4 *) (shm.s.sb + 64 * (4 * sx + sy) + 8 * ly);\
+            d4[0] = xa; d4[1] = xb;                                                          \
+        }                                                                                    \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        threadgroup const half * lsma = shm.s.sa + 4 * 64 * (sg % 2);                        \
+        threadgroup const float * lsmb = shm.s.sb + 2 * 64 * (sg / 2);                       \
+        for (int ik = 0; ik < 4; ++ik) {                                                     \
+            simdgroup_half8x8 ma[4];                                                         \
+            simdgroup_float8x8 mb[2];                                                        \
+            for (int i = 0; i < 4; ++i) simdgroup_load(ma[i], lsma + 64 * i, 8);             \
+            for (int i = 0; i < 2; ++i) simdgroup_load(mb[i], lsmb + 64 * i, 8);             \
+            for (int i = 0; i < 8; ++i) simdgroup_multiply_accumulate(mc[i], mb[i / 4], ma[i % 4], mc[i]);\
+            lsma += 8 * 64;                                                                  \
+            lsmb += 4 * 64;                                                                  \
+        }                                                                                    \
+    }                                                                                        \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                         \
+    for (int i = 0; i < 8; ++i)                                                              \
+        simdgroup_store(mc[i], shm.Cs + (16 * (sg / 2) + 8 * (i / 4)) * 64 + 32 * (sg % 2) + 8 * (i % 4), 64);\
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                         \
+    for (uint i = tid; i < 32 * 32; i += 128) {                                              \
+        const uint tt = i / 32, rr = i % 32;                                                 \
+        if (t0 + tt < (NT) && r0 + rr < p.ne1) YROW(t0 + tt)[r0 + rr] = silu(shm.Cs[tt * 64 + rr]) * shm.Cs[tt * 64 + 32 + rr];\
+    }
+
+#ifndef GU_OLD
+#define GU_OLD 0
+#endif
+#if GU_OLD
+#define MM_GU_ROWS 64
+#define MM_GU MM_GU_CORE
+#else
+#define MM_GU_ROWS 32
+#define MM_GU MM_GU2_CORE
+#endif
+
 #define MM_GU_KERNEL(T)                                                                      \
 kernel void mm_gu_##T(device const uchar * Wg [[buffer(0)]],                                 \
                       device const uchar * Wu [[buffer(1)]],                                 \
@@ -1516,8 +1578,8 @@ kernel void mm_gu_##T(device const uchar * Wg [[buffer(0)]],                    
                       uint2 tg [[threadgroup_position_in_grid]],                             \
                       uint tid [[thread_index_in_threadgroup]],                              \
                       uint sg [[simdgroup_index_in_threadgroup]]) {                          \
-    const uint r0 = tg.x * 64, t0 = tg.y * 32;                                               \
-    MM_GU_CORE(T, Wg, Wu, MM_XROW_D, MM_YROW_D, p.n_tok)                                     \
+    const uint r0 = tg.x * MM_GU_ROWS, t0 = tg.y * 32;                                       \
+    MM_GU(T, Wg, Wu, MM_XROW_D, MM_YROW_D, p.n_tok)                                          \
 }                                                                                            \
 kernel void mmidt_gu_##T(device const uchar * W [[buffer(0)]],                               \
                          device const float * x [[buffer(1)]],                               \
@@ -1533,8 +1595,8 @@ kernel void mmidt_gu_##T(device const uchar * W [[buffer(0)]],                  
     const mm_tile tl = tiles[tg.y];                                                          \
     const mm_entry e = ent[tl.ent_idx];                                                      \
     const mm_entry eu = ent[tl.ent_idx + ent_stride];                                        \
-    const uint r0 = tg.x * 64, t0 = tl.t0;                                                   \
-    MM_GU_CORE(T, W + e.w_off, W + eu.w_off, MM_XROW_I, MM_YROW_I, e.cnt)                    \
+    const uint r0 = tg.x * MM_GU_ROWS, t0 = tl.t0;                                           \
+    MM_GU(T, W + e.w_off, W + eu.w_off, MM_XROW_I, MM_YROW_I, e.cnt)                         \
 }
 
 MM_KERNEL(q8_0)
@@ -2289,6 +2351,67 @@ kernel void ple_apply_b(device const float * value [[buffer(0)]], device const f
             if (t < p.snap_rows) for (uint i = 0; i < n_hist; ++i) hsnap[(ulong) t * p.snap_stride + i * hcd + c] = hist[i * hcd + c];
         }
     }
+}
+
+// The same in three passes, every token and channel at once (the norm does not look at the history, and the conv
+// reads only earlier tokens of its own channel):
+// 1. ple_scale_b, grid (hc, T): the rms scale of token t in stream s
+kernel void ple_scale_b(device const float * value [[buffer(0)]], device const float * gate [[buffer(1)]],
+                        device float * scale [[buffer(2)]], constant bple_params & p [[buffer(3)]],
+                        uint2 st [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint2 ntg2 [[threads_per_threadgroup]]) {
+    threadgroup float sh[32];
+    const uint ntg = ntg2.x;
+    const uint s = st.x, t = st.y;
+    const float gs = gate[t * p.hc + s];
+    device const float * val = value + (ulong) t * p.n;
+    float ss = 0;
+    for (uint e = tid; e < p.n; e += ntg) { const float v = val[e] * gs; ss += v * v; }
+    ss = tg_sum(ss, sh, tid, ntg);
+    if (tid == 0) scale[t * p.hc + s] = rsqrt(ss / p.n + p.eps);
+}
+
+// the normed value of channel c (stream s, element e) at token t; t < 0 is the history, whose last row is t = -1
+static inline float ple_normed(int t, uint s, uint e, uint c, uint hcd, int n_hist, device const float * value,
+                               device const float * gate, device const float * scale, device const float * w_norm,
+                               device const float * hist, constant bple_params & p) {
+    if (t < 0) return hist[(ulong) (n_hist + t) * hcd + c];
+    return value[(ulong) t * p.n + e] * gate[t * p.hc + s] * scale[t * p.hc + s] * w_norm[c];
+}
+
+// 2. ple_conv_b, one thread per (channel, token): adds the engram output to R
+kernel void ple_conv_b(device const float * value [[buffer(0)]], device const float * gate [[buffer(1)]],
+                       device const float * scale [[buffer(2)]], device const float * w_norm [[buffer(3)]],
+                       device const half * conv_w [[buffer(4)]], device const float * hist [[buffer(5)]],
+                       device float * R [[buffer(6)]], constant bple_params & p [[buffer(7)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
+                       uint2 ntg2 [[threads_per_threadgroup]]) {
+    const uint hcd = p.n * p.hc, c = tg.x * ntg2.x + i, t = tg.y;
+    if (c >= hcd) return;
+    const uint s = c / p.n, e = c % p.n;
+    const int n_hist = (p.K - 1) * p.NG;
+    device const half * wc = conv_w + c * p.K;
+    float acc = float(wc[p.K - 1]) * ple_normed(t, s, e, c, hcd, n_hist, value, gate, scale, w_norm, hist, p);
+    for (uint k = 0; k + 1 < p.K; ++k)
+        acc += float(wc[k]) * ple_normed(int(t) - int((p.K - 1 - k) * p.NG), s, e, c, hcd, n_hist, value, gate, scale, w_norm, hist, p);
+    R[(ulong) t * hcd + c] += value[(ulong) t * p.n + e] * gate[t * p.hc + s] + silu(acc);
+}
+
+// 3. ple_hist_b, one thread per channel: the history after each row a rollback may return to, then after the last
+kernel void ple_hist_b(device const float * value [[buffer(0)]], device const float * gate [[buffer(1)]],
+                       device const float * scale [[buffer(2)]], device const float * w_norm [[buffer(3)]],
+                       device float * hist [[buffer(4)]], device float * hsnap [[buffer(5)]],
+                       constant bple_params & p [[buffer(6)]], uint c [[thread_position_in_grid]]) {
+    const uint hcd = p.n * p.hc;
+    if (c >= hcd) return;
+    const uint s = c / p.n, e = c % p.n;
+    const int n_hist = (p.K - 1) * p.NG;
+    for (uint t = 0; t < p.snap_rows; ++t) for (int i = 0; i < n_hist; ++i)
+        hsnap[(ulong) t * p.snap_stride + i * hcd + c] =
+            ple_normed(int(t) + 1 - n_hist + i, s, e, c, hcd, n_hist, value, gate, scale, w_norm, hist, p);
+    // rows move towards 0, so going up never reads a row already written
+    for (int i = 0; i < n_hist; ++i)
+        hist[i * hcd + c] = ple_normed(int(p.T) - n_hist + i, s, e, c, hcd, n_hist, value, gate, scale, w_norm, hist, p);
 }
 
 // MTP input: for every token t and hc stream s, [e_t ; h_t,s] (2n values), from e [T][n] and h [T][hc][n]

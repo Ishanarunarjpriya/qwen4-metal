@@ -124,14 +124,14 @@ struct gpu_ctx {
     mtl_buf * ent;          // batched expert products: gate, up, down entries of the current layer
     uint64_t ev;            // shared-event value at the start of the next token
 
-    int k_norm, k_hc_act, k_hc_collapse, k_hc_combine, k_gdn_conv, k_gdn_step, k_mul_sigmoid;
+    int k_norm, k_hc_act, k_hc_collapse, k_hc_combine, k_gdn_conv, k_gdn_step, k_gdn_step_r, k_mul_sigmoid;
     int k_attn_prep, k_attn_decode, k_swiglu, k_moe_sum, k_ple_gate, k_ple_apply, k_copy;
 
     // many-token path
     int T_max;
     mtl_buf * bact, * bint;  // float activations [T][...]; ints: pair ids, token ids, expert entries
     struct { size_t R, xn, lo, hgate, mixed, out, qkvz, ba, conv, bg, o, qg, kx, vx, qr, ao, rlog, shl,
-                    G, Hh, U, dd, ew, ple_emb, pkey, pval, pq, pgate, logits, vlogits, iqp, ikp, iq, mtp_e, mtp_h, mtp_in, mtp_hs;
+                    G, Hh, U, dd, ew, ple_emb, pkey, pval, pq, pgate, pscale, logits, vlogits, iqp, ikp, iq, mtp_e, mtp_h, mtp_in, mtp_hs;
                     size_t R2, ple_emb2; } b;   // second R / ple_emb: the next chunk's inputs, staged while this one runs
     dispatch_group_t stage;  // staging of the next chunk's inputs (embedding rows, engram rows)
     dispatch_queue_t stage_q;
@@ -139,7 +139,7 @@ struct gpu_ctx {
     struct { size_t pair, ids, iota, ent, tiles; } bi;
     int b_small, b_tiles, b_small_pairs;
     int bk_norm, bk_hc_act, bk_hc_collapse, bk_hc_combine, bk_gdn_conv, bk_gdn_step, bk_gdn_step_r, bk_mul_sigmoid;
-    int bk_attn_prep, bk_attn, bk_attn_m, bk_moe, bk_ple_gate, bk_ple_apply;
+    int bk_attn_prep, bk_attn, bk_attn_m, bk_moe, bk_ple_gate, bk_ple_apply, bk_ple_scale, bk_ple_conv, bk_ple_hist;
 
     // Neural Engine (Q4M_ANE=dir of blk.<il>.mlmodelc): each recurrent layer's qkv+gate product for chunks of
     // exactly ane_T tokens; loaded in the background, used once ane_ready
@@ -597,6 +597,7 @@ gpu_ctx * gpu_create(const model * m, int n_ctx, double cache_gb) {
     g->k_hc_combine = mtl_kernel("hc_combine");
     g->k_gdn_conv = mtl_kernel("gdn_conv");
     g->k_gdn_step = mtl_kernel("gdn_step");
+    g->k_gdn_step_r = getenv("Q4M_OLD_GDN") ? -1 : mtl_kernel("gdn_step_r");
     g->k_mul_sigmoid = mtl_kernel("mul_sigmoid");
     g->k_attn_prep = mtl_kernel("attn_prep");
     g->k_attn_decode = mtl_kernel("attn_decode");
@@ -836,13 +837,20 @@ static void enc_gdn(gpu_ctx * g, int il) {
     norm(g, A(g, g->a.conv), A(g, g->a.conv), A(g, g->a.conv), S, 2 * hp->n_k_heads, S, S, 0, false, true);
     PM('N');
 
-    struct { uint32_t S, Hk; float scale; } sp = { S, hp->n_k_heads, 1.0f / sqrtf((float) S) };
     const uint32_t Hv = hp->n_v_heads;
-    const mtl_arg sa[6] = {
-        A(g, g->a.conv), A(g, g->a.conv + hp->key_dim), A(g, g->a.conv + 2 * hp->key_dim), A(g, g->a.bg),
-        { g->gdn_state, (size_t) il * Hv * S * S * 4 }, A(g, g->a.o),
-    };
-    mtl_run(g->k_gdn_step, sa, 6, &sp, sizeof(sp), &Hv, sizeof(Hv), Hv, S);
+    const mtl_arg state = { g->gdn_state, (size_t) il * Hv * S * S * 4 };
+    if (S == 128 && g->k_gdn_step_r >= 0) {   // the many-token kernel with one token: the state read and written once
+        struct { uint32_t S, Hk, Hv, T, C, key_dim, o_stride; float scale; uint32_t snap_rows, snap_stride; } sp =
+            { S, hp->n_k_heads, Hv, 1, C, hp->key_dim, hp->value_dim, 1.0f / sqrtf((float) S), 0, 0 };
+        const mtl_arg sa[5] = { A(g, g->a.conv), A(g, g->a.bg), state, A(g, g->a.o), state };
+        mtl_run(g->k_gdn_step_r, sa, 5, &sp, sizeof(sp), NULL, 0, Hv * 4, 128);
+    } else {
+        struct { uint32_t S, Hk; float scale; } sp = { S, hp->n_k_heads, 1.0f / sqrtf((float) S) };
+        const mtl_arg sa[6] = {
+            A(g, g->a.conv), A(g, g->a.conv + hp->key_dim), A(g, g->a.conv + 2 * hp->key_dim), A(g, g->a.bg), state, A(g, g->a.o),
+        };
+        mtl_run(g->k_gdn_step, sa, 6, &sp, sizeof(sp), &Hv, sizeof(Hv), Hv, S);
+    }
     PM('S');
 
     norm(g, A(g, g->a.o), W(&L->ssm_norm), A(g, g->a.o), S, Hv, S, S, 0, true, false);
@@ -1549,7 +1557,7 @@ static bool batch_init(gpu_ctx * g, int T_max) {
     B(bg, T * 2 * hp->n_v_heads); B(o, T * hp->value_dim); B(qg, T * 2 * H * D); B(kx, T * Hkv * D); B(vx, T * Hkv * D);
     B(qr, T * H * D); B(ao, T * H * D); B(rlog, T * hp->n_expert); B(shl, T);
     B(G, (P + T) * ff); B(U, (P + T) * ff); B(Hh, (P + T) * ff); B(dd, (P + T) * n); B(ew, P);
-    B(ple_emb, T * hp->ple_n_heads * hp->ple_head_dim); B(pkey, T * hcd); B(pval, T * n); B(pq, T * hcd); B(pgate, T * hp->hc);
+    B(ple_emb, T * hp->ple_n_heads * hp->ple_head_dim); B(pkey, T * hcd); B(pval, T * n); B(pq, T * hcd); B(pgate, T * hp->hc); B(pscale, T * hp->hc);
     // MTP: catch-up runs in sub-chunks of MTP_CHUNK tokens; mtp_hs holds the trunk residual one position back
     B(mtp_e, MTP_CHUNK * n); B(mtp_h, MTP_CHUNK * hcd); B(mtp_in, MTP_CHUNK * 2 * hcd); B(mtp_hs, T * hcd);
     B(R2, T * hcd); B(ple_emb2, T * hp->ple_n_heads * hp->ple_head_dim);
@@ -1580,6 +1588,9 @@ static bool batch_init(gpu_ctx * g, int T_max) {
     g->bk_moe = mtl_kernel("moe_combine_b");
     g->bk_ple_gate = mtl_kernel("ple_gate_b");
     g->bk_ple_apply = mtl_kernel("ple_apply_b");
+    g->bk_ple_scale = getenv("Q4M_OLD_PLE") ? -1 : mtl_kernel("ple_scale_b");   // the same in three passes
+    g->bk_ple_conv = mtl_kernel("ple_conv_b");
+    g->bk_ple_hist = mtl_kernel("ple_hist_b");
     g->staged = 0;
     g->stage = dispatch_group_create();
     g->stage_q = dispatch_queue_create("q4m.stage", DISPATCH_QUEUE_SERIAL);
@@ -1714,11 +1725,22 @@ static void b_ple(gpu_ctx * g, int il, uint32_t T) {
     const uint32_t snap_rows = g->verify && g->rs_rows ? (T - 1 < (uint32_t) g->rs_rows ? T - 1 : (uint32_t) g->rs_rows) : 0;
     struct { uint32_t n, hc, K, NG, T; float eps; uint32_t snap_rows, snap_stride; } pp =
         { n, hp->hc, hp->ple_kernel, hp->ple_ngram, T, hp->eps, snap_rows, (uint32_t) (mtl_size(g->ple_hist) / 4) };
-    const mtl_arg aa[7] = {
-        BA(g, g->b.pval), BA(g, g->b.pgate), W(&L->ple_nc), W(&L->ple_conv), { g->ple_hist, 0 }, BA(g, g->b.R),
-        snap_rows ? (mtl_arg) { g->rs_ple, 0 } : (mtl_arg) { g->ple_hist, 0 },
-    };
-    mtl_run(g->bk_ple_apply, aa, 7, &pp, sizeof(pp), NULL, 0, hp->hc, 256);
+    const mtl_arg snap = snap_rows ? (mtl_arg) { g->rs_ple, 0 } : (mtl_arg) { g->ple_hist, 0 };
+    PM('o');
+    if (g->bk_ple_scale >= 0 && g->bk_ple_conv >= 0 && g->bk_ple_hist >= 0) {
+        const mtl_arg val = BA(g, g->b.pval), gate = BA(g, g->b.pgate), scale = BA(g, g->b.pscale), hist = { g->ple_hist, 0 };
+        const mtl_arg sa[3] = { val, gate, scale };
+        mtl_run2(g->bk_ple_scale, sa, 3, &pp, sizeof(pp), hp->hc, T, 256);
+        const mtl_arg ca[7] = { val, gate, scale, W(&L->ple_nc), W(&L->ple_conv), hist, BA(g, g->b.R) };
+        mtl_run2(g->bk_ple_conv, ca, 7, &pp, sizeof(pp), groups_of(hcd, 256), T, 256);
+        const mtl_arg ha[6] = { val, gate, scale, W(&L->ple_nc), hist, snap };
+        mtl_run(g->bk_ple_hist, ha, 6, &pp, sizeof(pp), NULL, 0, groups_of(hcd, 256), 256);
+    } else {
+        const mtl_arg aa[7] = {
+            BA(g, g->b.pval), BA(g, g->b.pgate), W(&L->ple_nc), W(&L->ple_conv), { g->ple_hist, 0 }, BA(g, g->b.R), snap,
+        };
+        mtl_run(g->bk_ple_apply, aa, 7, &pp, sizeof(pp), NULL, 0, hp->hc, 256);
+    }
     PM('p');
 }
 

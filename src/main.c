@@ -1531,6 +1531,7 @@ static int cmd_aneexport(const char * path, const char * dir) {
 // the default memory budget for this Mac and for other memory sizes
 static int cmd_budget(void) {
     printf("this Mac: %.1f GB of memory -> budget %.1f GB\n", gpu_ram_gb(), gpu_ram_budget_gb());
+    printf("available now: %.1f GB\n", gpu_mem_available_gb());
     const double sizes[] = { 8, 16, 18, 24, 32, 36, 48, 64, 96, 128 };
     for (int i = 0; i < (int) (sizeof(sizes) / sizeof(sizes[0])); ++i) {
         char v[32];
@@ -1542,6 +1543,8 @@ static int cmd_budget(void) {
     unsetenv("Q4M_RAM_GB");
     return 0;
 }
+
+#define SERVE_MIN_GB 7.5
 
 static int cmd_serve(const char * path, int port, int n_ctx) {
     model m;
@@ -1557,12 +1560,21 @@ static int cmd_serve(const char * path, int port, int n_ctx) {
         // drafting keeps copies of the recurrent state (~0.083 GB each; three for the MTP layer) for checking drafts;
         // block drafts also hold the draft's weights and context (~0.27 GB)
         const double spec_gb = !spec_wanted() ? 0.0 : server_dflash_path() ? 0.083 * server_keep_rows() + 0.27 : 0.25;
-        snprintf(v, sizeof(v), "%.2f", gpu_ram_budget_gb() - (pe ? atof(pe) : 768.0) / 1024.0 - spec_gb);
+        const double extra = (pe ? atof(pe) : 768.0) / 1024.0 + spec_gb;
+        double b = gpu_ram_budget_gb();
+        // what is free right now: never plan to push other apps into swap. Below SERVE_MIN_GB the expert cache is too
+        // small to be useful: start with that much anyway, and gpu_lock_start leaves unlocked what does not fit.
+        const double avail = gpu_mem_available_gb(), fit = avail - GPU_MEM_RESERVE_GB;
+        if (!getenv("Q4M_RAM_GB") && avail > 0 && fit < b) b = fit > SERVE_MIN_GB ? fit : SERVE_MIN_GB;
+        fprintf(stderr, "q4m: %.1f GB of memory available, using up to %.1f GB%s\n", avail, b,
+                fit < SERVE_MIN_GB ? " (low memory: close some apps for full speed)" : "");
+        snprintf(v, sizeof(v), "%.2f", b - extra);
         setenv("Q4M_BUDGET_GB", v, 1);
     }
     if (!t) return 1;
     gpu_ctx * g = gpu_create(&m, n_ctx, cache_gb_env());
     if (!g) return 1;
+    gpu_lock_start(g);
     const int rc = server_run(&m, t, g, n_ctx, port);
     gpu_free(g);
     tok_free(t);

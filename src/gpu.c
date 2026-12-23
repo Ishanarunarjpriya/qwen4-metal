@@ -1,5 +1,9 @@
 #include "gpu.h"
 #include <sys/sysctl.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <signal.h>
+#include <mach/mach.h>
 #include <Accelerate/Accelerate.h>
 #include "metal.h"
 #include "ane.h"
@@ -341,6 +345,28 @@ double gpu_ram_gb(void) {
     return mem / 1e9;
 }
 
+static double pages_gb(const char * name) {
+    unsigned int n = 0;
+    size_t len = sizeof(n);
+    return sysctlbyname(name, &n, &len, NULL, 0) == 0 ? (double) n * (double) vm_kernel_page_size / 1e9 : 0;
+}
+
+// sysctls rather than host_statistics64: macOS hands that one's callers old numbers when they ask often, and
+// lock_more asks before every piece. Q4M_HOLD_GB leaves that much more to other apps (and tests low memory).
+double gpu_mem_available_gb(void) {
+    const char * h = getenv("Q4M_HOLD_GB");
+    return pages_gb("vm.page_free_count") + pages_gb("vm.page_pageable_external_count") + pages_gb("vm.page_purgeable_count")
+         - (h ? atof(h) : 0);
+}
+
+// this process's memory that is compressed or swapped out: it has to come back in before it can be locked
+static double mem_swapped_gb(void) {
+    task_vm_info_data_t t;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &t, &n) != KERN_SUCCESS) return 0;
+    return (double) t.compressed / 1e9;
+}
+
 double gpu_ram_budget_gb(void) {
     const double ram = gpu_ram_gb();
     double b = ram - 8.05;   // 11.3 GB budget on an 18 GB Mac (memory for macOS, apps and file cache)
@@ -623,6 +649,97 @@ gpu_ctx * gpu_create(const model * m, int n_ctx, double cache_gb) {
         if (wait) load(); else dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), load);
     }
     return g;
+}
+
+// ---- wired memory (gpu.h). One pair of buffers per process; everything below runs on lk.q except the flags.
+#define LOCK_PIECE (256ull << 20)
+static struct {
+    dispatch_queue_t q;
+    dispatch_source_t src, test[2];
+    mtl_buf * buf[2];
+    size_t done[2];             // bytes locked from the start of each buffer
+    _Atomic bool busy, stop;    // a request is running; let go as soon as possible
+    _Atomic bool full;          // everything is locked
+    bool told;                  // the first result was logged
+} lk;
+
+static void lock_release(const char * why) {
+    size_t n = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (lk.done[i]) munlock(mtl_contents(lk.buf[i]), lk.done[i]);
+        n += lk.done[i];
+        lk.done[i] = 0;
+    }
+    lk.full = false;
+    if (n) fprintf(stderr, "gpu: %s: unlocked %.2f GB\n", why, n / 1e9);
+}
+
+static void lock_more(void) {
+    size_t before = 0, now = 0, total = 0;
+    const char * why = NULL;
+    for (int i = 0; i < 2; ++i) before += lk.done[i];
+    for (int i = 0; i < 2 && !why; ++i) {
+        const size_t size = mtl_size(lk.buf[i]);
+        while (lk.done[i] < size && !why) {
+            const size_t len = size - lk.done[i] < LOCK_PIECE ? size - lk.done[i] : LOCK_PIECE;
+            if (lk.stop) why = "memory pressure";
+            else if (gpu_mem_available_gb() < GPU_MEM_RESERVE_GB + len / 1e9) why = "not enough free memory";
+            else if (mlock((uint8_t *) mtl_contents(lk.buf[i]) + lk.done[i], len) != 0) why = strerror(errno);
+            else lk.done[i] += len;
+        }
+    }
+    for (int i = 0; i < 2; ++i) { now += lk.done[i]; total += mtl_size(lk.buf[i]); }
+    if (now != before || (why && !lk.told))
+        fprintf(stderr, "gpu: %.2f of %.2f GB locked in memory%s%s, %.1f GB still available\n", now / 1e9, total / 1e9,
+                why ? "; stopped: " : "", why ? why : "", gpu_mem_available_gb());
+    lk.told = true;
+    lk.full = now == total;
+}
+
+static void lock_pressure(bool critical) {
+    if (!critical && lk.busy) return;
+    lk.stop = true;
+    dispatch_async(lk.q, ^{ lock_release(critical ? "critical memory pressure" : "memory pressure while idle"); });
+}
+
+void gpu_lock_start(gpu_ctx * g) {
+    if (lk.q || (getenv("Q4M_LOCK") && !strcmp(getenv("Q4M_LOCK"), "0"))) return;
+    lk.buf[0] = g->dense;
+    lk.buf[1] = g->slots;
+    lk.q = dispatch_queue_create("q4m.lock", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    lk.src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                    DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    if (lk.src) {
+        dispatch_source_set_event_handler(lk.src, ^{
+            lock_pressure(dispatch_source_get_data(lk.src) & DISPATCH_MEMORYPRESSURE_CRITICAL);
+        });
+        dispatch_activate(lk.src);
+    }
+    if (getenv("Q4M_LOCK_TEST")) {   // SIGUSR1 stands in for a warning, SIGUSR2 for critical pressure
+        for (int k = 0; k < 2; ++k) {
+            signal(k ? SIGUSR2 : SIGUSR1, SIG_IGN);
+            dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, k ? SIGUSR2 : SIGUSR1, 0,
+                                                         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+            dispatch_source_set_event_handler(t, ^{ lock_pressure(k == 1); });
+            dispatch_activate(t);
+            lk.test[k] = t;
+        }
+    }
+    dispatch_async(lk.q, ^{ lock_more(); });
+}
+
+void gpu_lock_busy(gpu_ctx * g, bool busy) {
+    (void) g;
+    if (!lk.q) return;
+    lk.busy = busy;
+    if (!busy || lk.full) return;
+    int level = 0;   // 1 normal, 2 warning, 4 critical
+    size_t len = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, NULL, 0) != 0 || level != 1) return;
+    if (gpu_mem_available_gb() < GPU_MEM_RESERVE_GB + mem_swapped_gb()) return;
+    lk.stop = false;
+    dispatch_async(lk.q, ^{ lock_more(); });
 }
 
 void gpu_free(gpu_ctx * g) {

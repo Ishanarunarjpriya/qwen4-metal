@@ -31,10 +31,20 @@ typedef struct {
 // Q4M_RAM_GB pretends the Mac has that much (for testing); Q4M_BUDGET_GB sets the budget itself.
 double    gpu_ram_budget_gb(void);
 double    gpu_ram_gb(void);
+// GB that can be had now without pushing any app's memory into the compressor or swap: free, purgeable and
+// file-backed pages
+double    gpu_mem_available_gb(void);
 
 // cache_gb: bytes for routed experts; n_ctx: max tokens (attention cache)
 gpu_ctx * gpu_create(const model * m, int n_ctx, double cache_gb);
 void      gpu_free(gpu_ctx * g);
+
+// The server keeps the dense weights and the expert cache wired (mlock), so macOS cannot swap them out between
+// requests. Done on a background queue, a piece at a time, and only while GPU_MEM_RESERVE_GB stay available. Let go
+// again when macOS reports critical memory pressure, or a warning while no request runs; the next request retries.
+#define GPU_MEM_RESERVE_GB 1.0
+void      gpu_lock_start(gpu_ctx * g);
+void      gpu_lock_busy(gpu_ctx * g, bool busy);   // around each request
 
 // one token at the next position; writes n_vocab logits; cap (optional) sees l_last after every layer
 void      gpu_forward(gpu_ctx * g, int tok, float * logits, capture_fn cap, void * cap_ud);

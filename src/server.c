@@ -1546,7 +1546,9 @@ int server_run(const model * m, tokenizer * t, gpu_ctx * g, int n_ctx, int port)
         if (fd < 0) continue;
         http_req r;
         if (read_request(fd, &r)) {
+            gpu_lock_busy(g, true);
             dispatch(&s, fd, &r);
+            gpu_lock_busy(g, false);
             req_free(&r);
         }
         close(fd);

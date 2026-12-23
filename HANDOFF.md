@@ -1,3 +1,21 @@
+## Server memory: sized to what is free, then locked (2026-12-22)
+
+The server used the same budget (11.3 GB) however full the Mac was, and between requests macOS compressed or swapped
+~8 GB of it (14.6 GB of swap with other apps open). `serve` only; other commands and an explicit `Q4M_BUDGET_GB` /
+`Q4M_CACHE_GB` keep their sizing (an explicit budget is still locked).
+- **Sizing** (`cmd_serve`): total = min(11.3 GB, available - `GPU_MEM_RESERVE_GB` (1)), at least `SERVE_MIN_GB` (7.5).
+  Available (`gpu_mem_available_gb`) = free + file-backed + purgeable pages. Read by sysctl: `host_statistics64` gave
+  old numbers when asked often. `Q4M_HOLD_GB=n` leaves n GB more to other apps; `./q4m budget` prints it.
+- **Locking** (`gpu_lock_start`, `Q4M_LOCK=0` off): `mlock` of the dense weights and the expert cache on a background
+  queue, 256 MB at a time, only while 1 GB stays available. Unlocked at critical memory pressure, or at a warning while
+  no request runs; a later request locks again when pressure is normal and there is room. `Q4M_LOCK_TEST=1` makes
+  SIGUSR1 / SIGUSR2 stand in for a warning / critical pressure.
+- macOS refuses new locks past `vm.global_user_wire_limit` (14.7 GB here), counting what the GPU wires while it works.
+Tested on port 8099, 10.3 GB available: 2686 slots, 6.35 GB locked, swap unchanged through load and replies; the fake
+warning and critical pressure unlocked it (the reply in progress finished), the next request locked it again. With
+3.7 GB available (`Q4M_HOLD_GB=5`): 1668 slots, 2.14 of 4.55 GB locked, 18.5 tok/s against 23.5. Replies identical to
+the build before. Not tested: real memory pressure from macOS.
+
 ## Short prompts load only the experts they probably need (2026-12-22): 128-512 tokens 17-31% less time
 
 A chunk of T >= 64 loaded all 256 experts of every layer, so a short prompt (a tool result) cost about as much as
